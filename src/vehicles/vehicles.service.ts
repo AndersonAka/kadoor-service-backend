@@ -6,6 +6,7 @@ import { UpsertVehicleTypePricingDto } from './dto/upsert-vehicle-type-pricing.d
 import { PrismaService } from '../prisma/prisma.service';
 import { ListingModerationService } from '../listings/listing-moderation.service';
 import { ListingStatus, Prisma, Vehicle, VehicleTypePricing } from '@prisma/client';
+import { buildCityFilterList } from '../common/cities-ci';
 
 /** Champs tarifaires exposés aux clients (forme historique `typePricing`). */
 export type VehiclePricingSnapshot = {
@@ -338,6 +339,15 @@ export class VehiclesService {
       throw new NotFoundException(`Véhicule avec l'ID ${id} non trouvé`);
     }
     return vehicle;
+  }
+
+  /** Villes extraites des localisations publiées ; repli référentiel CI si vide. */
+  async findDistinctCities(): Promise<string[]> {
+    const rows = await this.prisma.vehicle.findMany({
+      where: { status: 'APPROVED', isAvailable: true, location: { not: null } },
+      select: { location: true },
+    });
+    return buildCityFilterList(rows.map((r) => r.location));
   }
 
   remove(id: string) {

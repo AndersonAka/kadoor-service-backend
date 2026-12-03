@@ -5,6 +5,7 @@ import { QueryApartmentsDto } from './dto/query-apartments.dto';
 import { PrismaService } from '../prisma/prisma.service';
 import { ListingModerationService } from '../listings/listing-moderation.service';
 import { ListingStatus, Prisma } from '@prisma/client';
+import { buildCityFilterList } from '../common/cities-ci';
 
 @Injectable()
 export class ApartmentsService {
@@ -252,6 +253,16 @@ export class ApartmentsService {
       throw new NotFoundException(`Appartement avec l'ID ${id} non trouvé`);
     }
     return apartment;
+  }
+
+  /** Villes distinctes des logements publiés ; repli référentiel CI si vide. */
+  async findDistinctCities(): Promise<string[]> {
+    const rows = await this.prisma.apartment.findMany({
+      where: { status: 'APPROVED', isAvailable: true },
+      select: { city: true },
+      distinct: ['city'],
+    });
+    return buildCityFilterList(rows.map((r) => r.city));
   }
 
   remove(id: string) {

@@ -30,6 +30,13 @@ export class ApartmentsController {
     return this.apartmentsService.findAll({ ...query, includeAllStatuses: false, status: undefined });
   }
 
+  @Get('cities')
+  @ApiOperation({ summary: 'Villes distinctes des logements publiés (filtre public)' })
+  @ApiResponse({ status: 200, description: 'Liste de villes' })
+  listCities() {
+    return this.apartmentsService.findDistinctCities();
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Récupérer les détails d\'un appartement' })
   @ApiParam({ name: 'id', description: 'ID de l\'appartement' })

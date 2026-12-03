@@ -37,6 +37,13 @@ export class VehiclesController {
     return pricing.map((p) => p.vehicleType);
   }
 
+  @Get('cities')
+  @ApiOperation({ summary: 'Villes distinctes extraites des véhicules publiés (filtre public)' })
+  @ApiResponse({ status: 200, description: 'Liste de villes' })
+  listCities() {
+    return this.vehiclesService.findDistinctCities();
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Récupérer les détails d\'un véhicule' })
   @ApiParam({ name: 'id', description: 'ID du véhicule' })
