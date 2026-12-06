@@ -1,5 +1,5 @@
 export type AuditOutcome = 'SUCCESS' | 'FAILURE' | 'DENIED';
-export type AuditSource = 'ADMIN_UI' | 'API' | 'WEBHOOK' | 'SYSTEM';
+export type AuditSource = 'ADMIN_UI' | 'PARTNER_UI' | 'API' | 'WEBHOOK' | 'SYSTEM';
 
 export interface AuditRecordInput {
   actorId?: string | null;

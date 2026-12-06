@@ -134,4 +134,55 @@ export class RentalPartnersController {
       dto,
     );
   }
+
+  @Get('internal-reservations')
+  @ApiOperation({ summary: 'Liste des blocages de dates (internes) d’un bien du loueur' })
+  listInternal(
+    @Request() req: any,
+    @Query('vehicleId') vehicleId?: string,
+    @Query('apartmentId') apartmentId?: string,
+  ) {
+    return this.reservationsService.listPartnerInternalReservations(
+      req.user.id,
+      vehicleId,
+      apartmentId,
+    );
+  }
+
+  @Post('internal-reservations')
+  @ApiOperation({ summary: 'Bloquer des dates sur un de ses biens (avant ou après publication)' })
+  createInternal(
+    @Request() req: any,
+    @Body()
+    body: { vehicleId?: string; apartmentId?: string; startDate: string; endDate: string; note?: string },
+  ) {
+    return this.reservationsService.createPartnerInternalReservation(
+      { id: req.user.id, email: req.user.email, role: req.user.role },
+      body,
+    );
+  }
+
+  @Patch('internal-reservations/:id')
+  @ApiOperation({ summary: 'Modifier un blocage de dates créé par le loueur (pas ceux de Kadoor)' })
+  updateInternal(
+    @Request() req: any,
+    @Param('id') id: string,
+    @Body() body: { startDate: string; endDate: string; note?: string },
+  ) {
+    return this.reservationsService.updatePartnerInternalReservation(
+      id,
+      { id: req.user.id, email: req.user.email, role: req.user.role },
+      body,
+    );
+  }
+
+  @Patch('internal-reservations/:id/cancel')
+  @ApiOperation({ summary: 'Annuler un blocage de dates créé par le loueur' })
+  cancelInternal(@Request() req: any, @Param('id') id: string) {
+    return this.reservationsService.cancelPartnerInternalReservation(id, {
+      id: req.user.id,
+      email: req.user.email,
+      role: req.user.role,
+    });
+  }
 }

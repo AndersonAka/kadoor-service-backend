@@ -605,13 +605,113 @@ export class ReservationsService {
     });
   }
 
+  /** Vérifie que le bien appartient au partenaire loueur du userId. */
+  private async assertListingOwnedByPartnerUser(
+    partnerUserId: string,
+    vehicleId?: string | null,
+    apartmentId?: string | null,
+  ) {
+    const partner = await this.prisma.partner.findFirst({
+      where: { userId: partnerUserId },
+      select: { id: true, category: true },
+    });
+    if (!partner) throw new ForbiddenException('Compte partenaire introuvable');
+
+    if (vehicleId) {
+      const vehicle = await this.prisma.vehicle.findUnique({
+        where: { id: vehicleId },
+        select: { id: true, partnerId: true, title: true },
+      });
+      if (!vehicle) throw new NotFoundException('Véhicule introuvable');
+      if (vehicle.partnerId !== partner.id) {
+        throw new ForbiddenException('Ce véhicule ne vous est pas rattaché');
+      }
+      return { partner, label: vehicle.title };
+    }
+
+    const apartment = await this.prisma.apartment.findUnique({
+      where: { id: apartmentId! },
+      select: { id: true, partnerId: true, title: true },
+    });
+    if (!apartment) throw new NotFoundException('Appartement introuvable');
+    if (apartment.partnerId !== partner.id) {
+      throw new ForbiddenException('Ce logement ne vous est pas rattaché');
+    }
+    return { partner, label: apartment.title };
+  }
+
+  /**
+   * Liste les réservations internes d’un bien du loueur.
+   * `canManage` = créée par ce loueur (les internes admin sont en lecture seule).
+   */
+  async listPartnerInternalReservations(
+    partnerUserId: string,
+    vehicleId?: string,
+    apartmentId?: string,
+  ) {
+    if (!vehicleId && !apartmentId) {
+      throw new BadRequestException('Véhicule ou appartement requis');
+    }
+    if (vehicleId && apartmentId) {
+      throw new BadRequestException('Un seul bien à la fois');
+    }
+    await this.assertListingOwnedByPartnerUser(partnerUserId, vehicleId, apartmentId);
+    const rows = await this.listInternalReservations(vehicleId, apartmentId);
+    return rows.map((row) => ({
+      ...row,
+      canManage: row.userId === partnerUserId,
+      createdByStaff: row.userId !== partnerUserId,
+    }));
+  }
+
+  /** Création interne par un loueur (ownership + notif staff). */
+  async createPartnerInternalReservation(
+    actor: { id: string; email?: string | null; role?: string | null },
+    input: { vehicleId?: string; apartmentId?: string; startDate: string; endDate: string; note?: string },
+  ) {
+    return this.createInternalReservation(actor, input, {
+      auditSource: 'PARTNER_UI',
+      requirePartnerOwnerUserId: actor.id,
+      notifyStaff: true,
+    });
+  }
+
+  async updatePartnerInternalReservation(
+    id: string,
+    actor: { id: string; email?: string | null; role?: string | null },
+    input: { startDate: string; endDate: string; note?: string },
+  ) {
+    return this.updateInternalReservation(id, actor, input, {
+      auditSource: 'PARTNER_UI',
+      requireCreatorUserId: actor.id,
+      requirePartnerOwnerUserId: actor.id,
+    });
+  }
+
+  async cancelPartnerInternalReservation(
+    id: string,
+    actor: { id: string; email?: string | null; role?: string | null },
+  ) {
+    return this.cancelInternalReservation(id, actor, {
+      auditSource: 'PARTNER_UI',
+      requireCreatorUserId: actor.id,
+      requirePartnerOwnerUserId: actor.id,
+    });
+  }
+
   /**
    * Réservation interne : occupe le bien sur la période (statut CONFIRMED),
    * sans paiement ni notification client. Refus si une réservation PENDING ou CONFIRMED chevauche.
+   * Autorisé aussi sur biens PENDING/REJECTED (blocage avant publication).
    */
   async createInternalReservation(
     actor: { id: string; email?: string | null; role?: string | null },
     input: { vehicleId?: string; apartmentId?: string; startDate: string; endDate: string; note?: string },
+    options?: {
+      auditSource?: 'ADMIN_UI' | 'PARTNER_UI';
+      requirePartnerOwnerUserId?: string;
+      notifyStaff?: boolean;
+    },
   ) {
     const { vehicleId, apartmentId, startDate, endDate } = input;
     if (!vehicleId && !apartmentId) {
@@ -644,15 +744,25 @@ export class ReservationsService {
       );
     }
 
-    if (vehicleId) {
-      const vehicle = await this.prisma.vehicle.findUnique({ where: { id: vehicleId }, select: { id: true } });
+    let listingLabel = '';
+    if (options?.requirePartnerOwnerUserId) {
+      const owned = await this.assertListingOwnedByPartnerUser(
+        options.requirePartnerOwnerUserId,
+        vehicleId,
+        apartmentId,
+      );
+      listingLabel = owned.label;
+    } else if (vehicleId) {
+      const vehicle = await this.prisma.vehicle.findUnique({ where: { id: vehicleId }, select: { id: true, title: true } });
       if (!vehicle) throw new NotFoundException('Véhicule introuvable');
+      listingLabel = vehicle.title;
     } else {
       const apartment = await this.prisma.apartment.findUnique({
         where: { id: apartmentId },
-        select: { id: true },
+        select: { id: true, title: true },
       });
       if (!apartment) throw new NotFoundException('Appartement introuvable');
+      listingLabel = apartment.title;
     }
 
     const booking = await this.prisma.booking.create({
@@ -674,7 +784,8 @@ export class ReservationsService {
       },
     });
 
-    const label = booking.vehicle?.title || booking.apartment?.title || booking.id;
+    const label = booking.vehicle?.title || booking.apartment?.title || listingLabel || booking.id;
+    const auditSource = options?.auditSource || 'ADMIN_UI';
     await this.audit.record({
       action: 'booking.internal_create',
       entityType: 'Booking',
@@ -683,7 +794,7 @@ export class ReservationsService {
       actorEmail: actor.email || undefined,
       actorRole: actor.role || undefined,
       outcome: 'SUCCESS',
-      source: 'ADMIN_UI',
+      source: auditSource,
       summary: `Réservation interne — ${label}`,
       after: {
         startDate: booking.startDate,
@@ -695,16 +806,45 @@ export class ReservationsService {
       },
     });
 
+    if (options?.notifyStaff) {
+      const startLabel = start.toLocaleDateString('fr-FR');
+      const endLabel = end.toLocaleDateString('fr-FR');
+      this.inAppNotifications
+        .createAdminBroadcast({
+          titleFr: 'Blocage de dates partenaire',
+          titleEn: 'Partner date block',
+          messageFr: `Le loueur a bloqué « ${label} » du ${startLabel} au ${endLabel}.`,
+          messageEn: `The rental partner blocked "${label}" from ${startLabel} to ${endLabel}.`,
+          link: `/admin/reservations/${booking.id}`,
+        })
+        .catch((err) => console.error('[Internal] Staff notify error:', err));
+    }
+
     return booking;
   }
 
   async cancelInternalReservation(
     id: string,
     actor: { id: string; email?: string | null; role?: string | null },
+    options?: {
+      auditSource?: 'ADMIN_UI' | 'PARTNER_UI';
+      requireCreatorUserId?: string;
+      requirePartnerOwnerUserId?: string;
+    },
   ) {
     const booking = await this.prisma.booking.findUnique({ where: { id } });
     if (!booking || booking.source !== 'INTERNAL') {
       throw new NotFoundException('Réservation interne introuvable');
+    }
+    if (options?.requirePartnerOwnerUserId) {
+      await this.assertListingOwnedByPartnerUser(
+        options.requirePartnerOwnerUserId,
+        booking.vehicleId,
+        booking.apartmentId,
+      );
+    }
+    if (options?.requireCreatorUserId && booking.userId !== options.requireCreatorUserId) {
+      throw new ForbiddenException('Cette réservation interne est en lecture seule (créée par Kadoor Service)');
     }
     if (booking.status === 'COMPLETED') {
       throw new BadRequestException('Cette réservation interne est déjà dans l\'historique');
@@ -724,7 +864,7 @@ export class ReservationsService {
       actorEmail: actor.email || undefined,
       actorRole: actor.role || undefined,
       outcome: 'SUCCESS',
-      source: 'ADMIN_UI',
+      source: options?.auditSource || 'ADMIN_UI',
       summary: 'Réservation interne annulée',
       before: { status: booking.status, startDate: booking.startDate, endDate: booking.endDate },
       after: { status: 'CANCELLED' },
@@ -741,6 +881,11 @@ export class ReservationsService {
     id: string,
     actor: { id: string; email?: string | null; role?: string | null },
     input: { startDate: string; endDate: string; note?: string },
+    options?: {
+      auditSource?: 'ADMIN_UI' | 'PARTNER_UI';
+      requireCreatorUserId?: string;
+      requirePartnerOwnerUserId?: string;
+    },
   ) {
     const booking = await this.prisma.booking.findUnique({
       where: { id },
@@ -751,6 +896,16 @@ export class ReservationsService {
     });
     if (!booking || booking.source !== 'INTERNAL') {
       throw new NotFoundException('Réservation interne introuvable');
+    }
+    if (options?.requirePartnerOwnerUserId) {
+      await this.assertListingOwnedByPartnerUser(
+        options.requirePartnerOwnerUserId,
+        booking.vehicleId,
+        booking.apartmentId,
+      );
+    }
+    if (options?.requireCreatorUserId && booking.userId !== options.requireCreatorUserId) {
+      throw new ForbiddenException('Cette réservation interne est en lecture seule (créée par Kadoor Service)');
     }
     if (booking.status === 'CANCELLED') {
       throw new BadRequestException('Une réservation interne annulée ne se modifie pas');
@@ -803,7 +958,7 @@ export class ReservationsService {
       actorEmail: actor.email || undefined,
       actorRole: actor.role || undefined,
       outcome: 'SUCCESS',
-      source: 'ADMIN_UI',
+      source: options?.auditSource || 'ADMIN_UI',
       summary: `Réservation interne corrigée — ${label}`,
       before: {
         startDate: booking.startDate,

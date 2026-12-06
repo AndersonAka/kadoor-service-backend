@@ -51,7 +51,9 @@ export class RentalPartnersService {
     startOfMonth.setDate(1);
     startOfMonth.setHours(0, 0, 0, 0);
 
+    // Exclure les réservations internes (blocage de dates) des stats / revenus
     const bookingWhere = {
+      source: { not: 'INTERNAL' as const },
       OR: [
         { vehicleId: { in: vehicleIds } },
         { apartmentId: { in: apartmentIds } },
@@ -240,6 +242,7 @@ export class RentalPartnersService {
     ]);
 
     const where = {
+      source: { not: 'INTERNAL' as const },
       OR: [
         { vehicleId: { in: vehicleIds } },
         { apartmentId: { in: apartmentIds } },
