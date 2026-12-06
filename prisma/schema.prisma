@@ -291,6 +291,21 @@ model Booking {
   promoCodeRel      PromoCode? @relation(fields: [promoCodeId], references: [id])
   promoDiscount     Float?   // Montant de réduction appliqué
 
+  /// Bien partenaire : attente de confirmation de disponibilité (sans paiement)
+  awaitingPartnerConfirmation Boolean   @default(false)
+  confirmationDeadline        DateTime?
+  /// Après dispo confirmée : délai pour payer (24 h)
+  paymentDeadline             DateTime?
+  availabilityConfirmedAt     DateTime?
+  availabilityConfirmedById   String?
+  /// Alternatives proposées au client (même type) : [{ id, kind, title }]
+  proposedAlternatives        Json?
+  proposalMessage             String?
+  proposalMadeAt              DateTime?
+  awaitingClientChoice        Boolean   @default(false)
+  /// Notif « expire dans 30 min » déjà envoyée pour le délai courant
+  expiryWarningSentAt         DateTime?
+
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
@@ -311,6 +326,8 @@ model Booking {
   depositNote          String?
 
   @@index([source, status])
+  @@index([awaitingPartnerConfirmation, confirmationDeadline])
+  @@index([paymentDeadline, status])
 }
 
 model Invoice {

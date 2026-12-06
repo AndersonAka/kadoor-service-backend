@@ -12,6 +12,7 @@ import { NotificationsModule } from '../notifications/notifications.module';
 import { SettingsModule } from '../settings/settings.module';
 import { PromoCodesModule } from '../promo-codes/promo-codes.module';
 import { GeniusPayModule } from '../payments/providers/geniuspay/geniuspay.module';
+import { PartnerAvailabilityService } from './partner-availability.service';
 
 @Module({
   imports: [
@@ -27,8 +28,8 @@ import { GeniusPayModule } from '../payments/providers/geniuspay/geniuspay.modul
     PromoCodesModule,
     GeniusPayModule,
   ],
-  providers: [ReservationsService],
+  providers: [ReservationsService, PartnerAvailabilityService],
   controllers: [ReservationsController],
-  exports: [ReservationsService],
+  exports: [ReservationsService, PartnerAvailabilityService],
 })
 export class ReservationsModule {}

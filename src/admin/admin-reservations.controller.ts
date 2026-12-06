@@ -1,6 +1,7 @@
 import { Controller, Get, Patch, Post, Param, Query, Body, UseGuards, Request } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiParam, ApiBearerAuth } from '@nestjs/swagger';
 import { ReservationsService } from '../reservations/reservations.service';
+import { ProposeAlternativesDto } from '../reservations/dto/partner-booking-actions.dto';
 import { AdminQueryDto } from './dto/admin-query.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
@@ -95,5 +96,42 @@ export class AdminReservationsController {
   @ApiResponse({ status: 200, description: 'Réservation annulée avec succès' })
   cancel(@Param('id') id: string) {
     return this.reservationsService.cancel(id);
+  }
+
+  @Post(':id/confirm-availability')
+  @ApiOperation({ summary: 'Confirmer la disponibilité (bien partenaire) → ouvre le paiement client 24 h' })
+  confirmAvailability(
+    @Param('id') id: string,
+    @Request() req: { user: { id: string; role?: string } },
+  ) {
+    return this.reservationsService.confirmPartnerAvailability(id, req.user);
+  }
+
+  @Post(':id/refuse-availability')
+  @ApiOperation({ summary: 'Refuser la disponibilité sans alternative → annulation' })
+  refuseAvailability(
+    @Param('id') id: string,
+    @Request() req: { user: { id: string; role?: string } },
+  ) {
+    return this.reservationsService.refusePartnerAvailability(id, req.user);
+  }
+
+  @Get(':id/alternative-candidates')
+  @ApiOperation({ summary: 'Liste des biens du même type disponibles comme alternatives' })
+  listAlternatives(
+    @Param('id') id: string,
+    @Request() req: { user: { id: string; role?: string } },
+  ) {
+    return this.reservationsService.listPartnerAlternatives(id, req.user);
+  }
+
+  @Post(':id/propose-alternatives')
+  @ApiOperation({ summary: 'Proposer 1–N alternatives (même type) au client' })
+  proposeAlternatives(
+    @Param('id') id: string,
+    @Body() dto: ProposeAlternativesDto,
+    @Request() req: { user: { id: string; role?: string } },
+  ) {
+    return this.reservationsService.proposePartnerAlternatives(id, req.user, dto);
   }
 }

@@ -12,6 +12,8 @@ import { GeniusPayService } from '../payments/providers/geniuspay/geniuspay.serv
 import { SettingsService } from '../settings/settings.service';
 import { PromoCodesService } from '../promo-codes/promo-codes.service';
 import { AuditService } from '../audit/audit.service';
+import { PartnerAvailabilityService } from './partner-availability.service';
+import { ProposeAlternativesDto } from './dto/partner-booking-actions.dto';
 
 /** Clés SiteSettings — forfaits kilométriques */
 const MILEAGE_TIER1_KM_KEY   = 'mileage_tier1_limit';          // km/jour inclus (défaut 100)
@@ -35,6 +37,7 @@ export class ReservationsService {
     private settingsService: SettingsService,
     private promoCodesService: PromoCodesService,
     private audit: AuditService,
+    private partnerAvailability: PartnerAvailabilityService,
   ) {}
 
   /** Tarification du véhicule (champs sur Vehicle). */
@@ -181,6 +184,12 @@ export class ReservationsService {
       throw new NotFoundException('Véhicule non trouvé');
     }
 
+    if ((vehicle as { partnerId?: string | null }).partnerId) {
+      throw new BadRequestException(
+        'Ce bien nécessite une vérification de disponibilité. Utilisez le parcours de réservation standard.',
+      );
+    }
+
     const pricing = this.requireVehiclePricing(vehicle);
 
     const days = this.calculateDays(start, end);
@@ -258,6 +267,12 @@ export class ReservationsService {
     const apartment = await this.apartmentsService.findOne(apartmentId);
     if (!apartment) {
       throw new NotFoundException('Appartement non trouvé');
+    }
+
+    if ((apartment as { partnerId?: string | null }).partnerId) {
+      throw new BadRequestException(
+        'Ce bien nécessite une vérification de disponibilité. Utilisez le parcours de réservation standard.',
+      );
     }
 
     // Calculer le prix total
@@ -1083,6 +1098,11 @@ export class ReservationsService {
     const promo = await this.applyPromoCode(dto.promoCode, totalPrice, 'VEHICLE', userId);
     totalPrice = promo.finalAmount;
 
+    const isPartnerListing = !!(vehicle as { partnerId?: string | null }).partnerId;
+    const confirmationDeadline = isPartnerListing
+      ? this.partnerAvailability.hoursFromNow(24)
+      : null;
+
     const booking = await this.prisma.booking.create({
       data: {
         userId,
@@ -1103,12 +1123,25 @@ export class ReservationsService {
         promoCode: promo.promoCode,
         promoCodeId: promo.promoCodeId,
         promoDiscount: promo.promoDiscount,
+        awaitingPartnerConfirmation: isPartnerListing,
+        confirmationDeadline,
       },
       include: {
         vehicle: true,
         user: { select: { id: true, email: true, firstName: true, lastName: true, phone: true } },
       },
     });
+
+    // Biens hors Kadoor : pas de paiement immédiat — confirmation de disponibilité sous 24 h
+    if (isPartnerListing) {
+      await this.partnerAvailability.notifyPartnerAndStaffNewRequest(booking);
+      return {
+        booking,
+        paymentUrl: null,
+        requiresConfirmation: true,
+        message: this.partnerAvailability.clientPendingMessage(),
+      };
+    }
 
     const callbackUrl = this.buildCallbackUrl(booking.id);
     const result = await this.geniusPayService.createPayment({
@@ -1172,6 +1205,11 @@ export class ReservationsService {
     const promo = await this.applyPromoCode(dto.promoCode, totalPrice, 'APARTMENT', userId);
     totalPrice = promo.finalAmount;
 
+    const isPartnerListing = !!(apartment as { partnerId?: string | null }).partnerId;
+    const confirmationDeadline = isPartnerListing
+      ? this.partnerAvailability.hoursFromNow(24)
+      : null;
+
     const booking = await this.prisma.booking.create({
       data: {
         userId,
@@ -1184,12 +1222,24 @@ export class ReservationsService {
         promoCode: promo.promoCode,
         promoCodeId: promo.promoCodeId,
         promoDiscount: promo.promoDiscount,
+        awaitingPartnerConfirmation: isPartnerListing,
+        confirmationDeadline,
       },
       include: {
         apartment: true,
         user: { select: { id: true, email: true, firstName: true, lastName: true, phone: true } },
       },
     });
+
+    if (isPartnerListing) {
+      await this.partnerAvailability.notifyPartnerAndStaffNewRequest(booking);
+      return {
+        booking,
+        paymentUrl: null,
+        requiresConfirmation: true,
+        message: this.partnerAvailability.clientPendingMessage(),
+      };
+    }
 
     const callbackUrl = this.buildCallbackUrl(booking.id);
     const result = await this.geniusPayService.createPayment({
@@ -1301,6 +1351,19 @@ export class ReservationsService {
     }
     if (booking.status !== 'PENDING') {
       throw new BadRequestException('Seules les réservations en attente de paiement peuvent être réglées');
+    }
+    if (booking.awaitingPartnerConfirmation) {
+      throw new BadRequestException(
+        'La disponibilité du bien est encore en cours de vérification. Le paiement sera possible ensuite.',
+      );
+    }
+    if (booking.awaitingClientChoice) {
+      throw new BadRequestException(
+        'Veuillez d’abord choisir une option proposée avant de payer.',
+      );
+    }
+    if (booking.paymentDeadline && booking.paymentDeadline < new Date()) {
+      throw new BadRequestException('Le délai de paiement est dépassé. Cette réservation a expiré.');
     }
     if (!booking.totalPrice || booking.totalPrice <= 0) {
       throw new BadRequestException('Montant de réservation invalide');
@@ -1415,5 +1478,35 @@ export class ReservationsService {
     }
 
     return { status: 'ok' };
+  }
+
+  // ─── Flux disponibilité biens partenaires ───────────────────────────────
+
+  confirmPartnerAvailability(bookingId: string, actor: { id: string; role?: string }) {
+    return this.partnerAvailability.confirmAvailability(bookingId, actor);
+  }
+
+  refusePartnerAvailability(bookingId: string, actor: { id: string; role?: string }) {
+    return this.partnerAvailability.refuseAvailability(bookingId, actor);
+  }
+
+  proposePartnerAlternatives(
+    bookingId: string,
+    actor: { id: string; role?: string },
+    dto: ProposeAlternativesDto,
+  ) {
+    return this.partnerAvailability.proposeAlternatives(bookingId, actor, dto);
+  }
+
+  listPartnerAlternatives(bookingId: string, actor: { id: string; role?: string }) {
+    return this.partnerAvailability.listAlternativeCandidates(bookingId, actor);
+  }
+
+  acceptBookingAlternative(bookingId: string, userId: string, alternativeId: string) {
+    return this.partnerAvailability.acceptAlternative(bookingId, userId, alternativeId);
+  }
+
+  declineBookingAlternatives(bookingId: string, userId: string) {
+    return this.partnerAvailability.declineAlternatives(bookingId, userId);
   }
 }

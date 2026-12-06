@@ -14,6 +14,7 @@ import { ApiTags, ApiOperation, ApiResponse, ApiParam, ApiQuery, ApiBearerAuth }
 import { ReservationsService } from './reservations.service';
 import { CreateReservationVehicleDto } from './dto/create-reservation-vehicle.dto';
 import { CreateReservationApartmentDto } from './dto/create-reservation-apartment.dto';
+import { AcceptAlternativeDto } from './dto/partner-booking-actions.dto';
 import { AuthGuard } from '@nestjs/passport';
 
 @ApiTags('reservations')
@@ -153,5 +154,29 @@ export class ReservationsController {
     const userId = req.user?.id || req.user?.userId;
     if (!userId) throw new UnauthorizedException('Utilisateur non authentifié');
     return this.reservationsService.resumePayment(bookingId, userId, req.user?.email);
+  }
+
+  @Post(':id/accept-alternative')
+  @UseGuards(AuthGuard('jwt'))
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Client : accepter une alternative proposée' })
+  acceptAlternative(
+    @Param('id') id: string,
+    @Body() dto: AcceptAlternativeDto,
+    @Request() req: any,
+  ) {
+    const userId = req.user?.id || req.user?.userId;
+    if (!userId) throw new UnauthorizedException('Utilisateur non authentifié');
+    return this.reservationsService.acceptBookingAlternative(id, userId, dto.alternativeId);
+  }
+
+  @Post(':id/decline-alternatives')
+  @UseGuards(AuthGuard('jwt'))
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Client : refuser les alternatives proposées' })
+  declineAlternatives(@Param('id') id: string, @Request() req: any) {
+    const userId = req.user?.id || req.user?.userId;
+    if (!userId) throw new UnauthorizedException('Utilisateur non authentifié');
+    return this.reservationsService.declineBookingAlternatives(id, userId);
   }
 }

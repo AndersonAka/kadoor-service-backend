@@ -4,6 +4,8 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
 import { RentalPartnersService } from './rental-partners.service';
+import { ReservationsService } from '../reservations/reservations.service';
+import { ProposeAlternativesDto } from '../reservations/dto/partner-booking-actions.dto';
 import { CreateVehicleDto } from '../vehicles/dto/create-vehicle.dto';
 import { CreateApartmentDto } from '../apartments/dto/create-apartment.dto';
 import { UpdateVehicleDto } from '../vehicles/dto/update-vehicle.dto';
@@ -15,7 +17,10 @@ import { UpdateApartmentDto } from '../apartments/dto/update-apartment.dto';
 @Roles('RENTAL_PARTNER')
 @Controller('rental-partner')
 export class RentalPartnersController {
-  constructor(private readonly rentalPartnersService: RentalPartnersService) {}
+  constructor(
+    private readonly rentalPartnersService: RentalPartnersService,
+    private readonly reservationsService: ReservationsService,
+  ) {}
 
   @Get('profile')
   @ApiOperation({ summary: 'Profil partenaire du loueur connecté' })
@@ -87,5 +92,46 @@ export class RentalPartnersController {
     const parsedPage = Math.max(1, parseInt(page || '1', 10) || 1);
     const parsedLimit = Math.min(100, Math.max(1, parseInt(limit || '20', 10) || 20));
     return this.rentalPartnersService.getMyBookings(req.user.id, parsedPage, parsedLimit);
+  }
+
+  @Post('bookings/:id/confirm-availability')
+  @ApiOperation({ summary: 'Confirmer la disponibilité → le client peut payer sous 24 h' })
+  confirmAvailability(@Param('id') id: string, @Request() req: any) {
+    return this.reservationsService.confirmPartnerAvailability(id, {
+      id: req.user.id,
+      role: req.user.role,
+    });
+  }
+
+  @Post('bookings/:id/refuse-availability')
+  @ApiOperation({ summary: 'Indiquer le bien indisponible sans alternative' })
+  refuseAvailability(@Param('id') id: string, @Request() req: any) {
+    return this.reservationsService.refusePartnerAvailability(id, {
+      id: req.user.id,
+      role: req.user.role,
+    });
+  }
+
+  @Get('bookings/:id/alternative-candidates')
+  @ApiOperation({ summary: 'Candidats alternatives (même type)' })
+  listAlternatives(@Param('id') id: string, @Request() req: any) {
+    return this.reservationsService.listPartnerAlternatives(id, {
+      id: req.user.id,
+      role: req.user.role,
+    });
+  }
+
+  @Post('bookings/:id/propose-alternatives')
+  @ApiOperation({ summary: 'Proposer des alternatives au client' })
+  proposeAlternatives(
+    @Param('id') id: string,
+    @Body() dto: ProposeAlternativesDto,
+    @Request() req: any,
+  ) {
+    return this.reservationsService.proposePartnerAlternatives(
+      id,
+      { id: req.user.id, role: req.user.role },
+      dto,
+    );
   }
 }
