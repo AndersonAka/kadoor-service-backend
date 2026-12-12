@@ -14,9 +14,19 @@ export class EmailService {
     private readonly oneSignalService: OneSignalService,
     private readonly configService: ConfigService,
   ) {
-    this.fromName = this.configService.get<string>('EMAIL_FROM_NAME') || 'KADOOR SERVICE';
-    this.fromAddress = this.configService.get<string>('EMAIL_FROM_ADDRESS') || 'no-reply@kadoorservice.com';
-    this.frontendUrl = this.configService.get<string>('FRONTEND_URL') || 'http://localhost:3000';
+    this.fromName = (this.configService.get<string>('EMAIL_FROM_NAME') || 'KADOOR SERVICE').trim();
+    this.fromAddress = (
+      this.configService.get<string>('EMAIL_FROM_ADDRESS') || 'no-reply@mail.kadoorservice.com'
+    ).trim();
+    this.frontendUrl = (this.configService.get<string>('FRONTEND_URL') || 'http://localhost:3000').trim();
+
+    if (!this.fromAddress.includes('@mail.kadoorservice.com')) {
+      this.logger.warn(
+        `[EmailDiag] EMAIL_FROM_ADDRESS="${this.fromAddress}" — domaine expéditeur attendu: no-reply@mail.kadoorservice.com (domaine OneSignal/LWS vérifié). Un From incorrect peut donner 0 destinataire / bounce.`,
+      );
+    } else {
+      this.logger.log(`[EmailDiag] Expéditeur email OK: ${this.fromName} <${this.fromAddress}>`);
+    }
   }
 
   /**

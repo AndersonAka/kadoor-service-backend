@@ -21,8 +21,10 @@ export class NotificationsService {
     private readonly configService: ConfigService,
     private readonly prisma: PrismaService,
   ) {
-    this.fromName = this.configService.get<string>('EMAIL_FROM_NAME') || 'KADOOR SERVICE';
-    this.fromAddress = this.configService.get<string>('EMAIL_FROM_ADDRESS') || 'no-reply@kadoorservice.com';
+    this.fromName = (this.configService.get<string>('EMAIL_FROM_NAME') || 'KADOOR SERVICE').trim();
+    this.fromAddress = (
+      this.configService.get<string>('EMAIL_FROM_ADDRESS') || 'no-reply@mail.kadoorservice.com'
+    ).trim();
   }
 
   /**

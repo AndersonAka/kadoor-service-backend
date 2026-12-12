@@ -204,6 +204,7 @@ export class OneSignalService {
       );
 
       if (this.isSuccessfulDelivery(primary.result)) {
+        await this.logDeliveryStats(primary.result!.id!, tokens, dto.subject);
         return primary.result as OneSignal.CreateNotificationSuccessResponse;
       }
 
@@ -222,7 +223,13 @@ export class OneSignalService {
       );
 
       if (this.isSuccessfulDelivery(fallback.result)) {
+        await this.logDeliveryStats(fallback.result!.id!, tokens, dto.subject);
         return fallback.result as OneSignal.CreateNotificationSuccessResponse;
+      }
+
+      const lastId = fallback.result?.id || primary.result?.id;
+      if (lastId) {
+        await this.logDeliveryStats(lastId, tokens, dto.subject);
       }
 
       this.logger.error(
@@ -246,6 +253,73 @@ export class OneSignalService {
       return result.recipients > 0;
     }
     return true;
+  }
+
+  /**
+   * Après acceptation API, OneSignal peut encore afficher 0 destinataire
+   * (suppression, bounce, from non vérifié). On interroge View Message.
+   */
+  private async logDeliveryStats(
+    messageId: string,
+    tokens: string[],
+    subject: string,
+  ): Promise<void> {
+    try {
+      // Laisser OneSignal finaliser le ciblage / la file
+      await new Promise((r) => setTimeout(r, 2500));
+
+      const url = `https://api.onesignal.com/notifications/${messageId}?app_id=${encodeURIComponent(this.appId)}`;
+      const response = await fetch(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Key ${this.restApiKey}`,
+          Accept: 'application/json',
+        },
+      });
+      const rawText = await response.text();
+      let data: Record<string, any> = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        this.logger.warn(
+          `[EmailDiag] DELIVERY stats non-JSON id=${messageId} HTTP=${response.status} raw=${rawText.slice(0, 400)}`,
+        );
+        return;
+      }
+
+      const emailStats = data?.platform_delivery_stats?.email || {};
+      const summary = {
+        successful: data.successful ?? emailStats.successful,
+        failed: data.failed ?? emailStats.failed,
+        errored: data.errored ?? emailStats.errored,
+        remaining: data.remaining ?? emailStats.remaining,
+        received: data.received ?? emailStats.received,
+        converted: data.converted ?? emailStats.converted,
+        suppressed: emailStats.suppressed,
+        bounced: emailStats.bounced,
+        unsubscribed: emailStats.unsubscribed,
+        include_player_ids: data.include_player_ids,
+        email_to: data.email_to,
+        include_email_tokens: data.include_email_tokens,
+        contents_subject: data.email_subject || subject,
+      };
+
+      const delivered =
+        Number(summary.successful || 0) + Number(summary.received || 0);
+      const level =
+        delivered > 0 ? 'log' : response.ok ? 'warn' : 'error';
+
+      this.logger[level](
+        `[EmailDiag] DELIVERY id=${messageId} to=[${tokens.join(' | ')}] ` +
+          `successful=${summary.successful ?? 'n/a'} received=${summary.received ?? 'n/a'} ` +
+          `failed=${summary.failed ?? 'n/a'} errored=${summary.errored ?? 'n/a'} remaining=${summary.remaining ?? 'n/a'} ` +
+          `suppressed=${summary.suppressed ?? 'n/a'} bounced=${summary.bounced ?? 'n/a'} unsubscribed=${summary.unsubscribed ?? 'n/a'} ` +
+          `email_to=${JSON.stringify(summary.email_to || null)} rawStats=${JSON.stringify(emailStats).slice(0, 500)}`,
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`[EmailDiag] DELIVERY stats EXCEPTION id=${messageId} | ${msg}`);
+    }
   }
 
   private async postEmailNotification(
