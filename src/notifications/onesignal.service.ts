@@ -8,12 +8,14 @@ export class OneSignalService {
   private readonly logger = new Logger(OneSignalService.name);
   private readonly client: OneSignal.DefaultApi;
   private readonly appId: string;
+  private readonly restApiKey: string;
   private readonly isConfigured: boolean;
 
   constructor(private readonly configService: ConfigService) {
     const restApiKey = this.configService.get<string>('ONESIGNAL_REST_API_KEY');
     const appId = this.configService.get<string>('ONESIGNAL_APP_ID');
 
+    this.restApiKey = restApiKey || '';
     this.isConfigured = !!(restApiKey && appId);
     this.appId = appId || '';
 
@@ -90,8 +92,7 @@ export class OneSignalService {
   }
 
   /**
-   * Garantit qu’une adresse existe comme subscription Email OneSignal
-   * (sinon l’envoi peut être accepté API mais 0 destinataire touché).
+   * Garantit une subscription Email OneSignal (enabled) pour l’adresse.
    */
   async ensureEmailSubscription(email: string): Promise<void> {
     const normalized = (email || '').trim().toLowerCase();
@@ -103,7 +104,11 @@ export class OneSignalService {
   }
 
   /**
-   * Envoie un email via OneSignal
+   * Envoie un email via l’API Email OneSignal (`?c=email` + `email_to`).
+   *
+   * Important : le SDK node `@onesignal/node-onesignal@5.4.0-beta1` ne connaît pas
+   * `email_to` et POST sur `/notifications` sans canal email — ce qui produit des
+   * messages « créés » avec 0 destinataire si la subscription n’est pas Subscribed.
    */
   async sendEmail(dto: SendEmailDto): Promise<OneSignal.CreateNotificationSuccessResponse | null> {
     if (!this.isConfigured) {
@@ -121,44 +126,52 @@ export class OneSignalService {
     }
 
     try {
-      // Créer / rattacher les subscriptions Email avant l’envoi transactionnel
+      // Best-effort : rattacher / réactiver la subscription avant l’envoi
       await Promise.all(tokens.map((email) => this.ensureEmailSubscription(email)));
-      // Court délai : OneSignal peut ne pas cibler une subscription tout juste créée
-      await new Promise((r) => setTimeout(r, 400));
 
-      const notification = new OneSignal.Notification();
-      notification.app_id = this.appId;
+      const body: Record<string, unknown> = {
+        app_id: this.appId,
+        // Ciblage Email officiel (crée la subscription si absente)
+        email_to: tokens,
+        email_subject: dto.subject,
+        email_body: dto.body,
+        // Transactionnel : inclure aussi les Unsubscribed
+        include_unsubscribed:
+          dto.includeUnsubscribed !== undefined ? dto.includeUnsubscribed : true,
+      };
 
-      // Ciblage : include_email_tokens + email_to (API OneSignal Email)
-      notification.include_email_tokens = tokens;
-      (notification as OneSignal.Notification & { email_to?: string[] }).email_to = tokens;
-
-      // Contenu email
-      notification.email_subject = dto.subject;
-      notification.email_body = dto.body;
-
-      if (dto.fromName) {
-        notification.email_from_name = dto.fromName;
-      }
-      if (dto.fromAddress) {
-        notification.email_from_address = dto.fromAddress;
-      }
-      if (dto.preheader) {
-        notification.email_preheader = dto.preheader;
-      }
-
-      // Options
+      if (dto.fromName) body.email_from_name = dto.fromName;
+      if (dto.fromAddress) body.email_from_address = dto.fromAddress;
+      if (dto.preheader) body.email_preheader = dto.preheader;
       if (dto.disableEmailClickTracking !== undefined) {
-        notification.disable_email_click_tracking = dto.disableEmailClickTracking;
+        body.disable_email_click_tracking = dto.disableEmailClickTracking;
       }
-      // Transactionnel : envoyer aussi aux adresses « unsubscribed »
-      notification.include_unsubscribed =
-        dto.includeUnsubscribed !== undefined ? dto.includeUnsubscribed : true;
 
-      const result = await this.client.createNotification(notification);
+      const response = await fetch('https://api.onesignal.com/notifications?c=email', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Key ${this.restApiKey}`,
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+
+      const result = (await response.json()) as OneSignal.CreateNotificationSuccessResponse & {
+        errors?: unknown;
+        id?: string;
+      };
+
+      if (!response.ok) {
+        this.logger.error(
+          `OneSignal email HTTP ${response.status} → ${tokens.join(', ')} | ${JSON.stringify(result)}`,
+        );
+        return null;
+      }
+
       if (!result?.id) {
         this.logger.warn(
-          `Email OneSignal sans id (0 destinataire ?) → ${tokens.join(', ')} | errors=${JSON.stringify((result as any)?.errors || null)}`,
+          `Email OneSignal sans destinataire → ${tokens.join(', ')} | errors=${JSON.stringify(result?.errors || result)}`,
         );
       } else {
         this.logger.log(`Email sent to ${tokens.length} recipient(s): ${result.id}`);
@@ -194,7 +207,11 @@ export class OneSignalService {
       const subscriptions: OneSignal.Subscription[] = [];
 
       if (params.email) {
-        subscriptions.push({ type: 'Email', token: params.email });
+        subscriptions.push({
+          type: 'Email',
+          token: params.email.trim().toLowerCase(),
+          enabled: true,
+        });
       }
 
       if (params.phoneNumber) {
@@ -214,7 +231,10 @@ export class OneSignalService {
       this.logger.log(`User created/updated in OneSignal: ${params.externalId}`);
       return result;
     } catch (error) {
-      this.logger.error('Failed to create/update user in OneSignal', error);
+      this.logger.error(
+        `Failed to create/update user in OneSignal (${params.externalId})`,
+        error,
+      );
       return null;
     }
   }

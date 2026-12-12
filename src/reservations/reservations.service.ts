@@ -1128,7 +1128,13 @@ export class ReservationsService {
     if (partnerId) {
       const partner = await this.prisma.partner.findUnique({
         where: { id: partnerId },
-        select: { userId: true, email: true, fullName: true, legalName: true },
+        select: {
+          userId: true,
+          email: true,
+          fullName: true,
+          legalName: true,
+          user: { select: { email: true } },
+        },
       });
       if (partner?.userId) {
         this.inAppNotifications
@@ -1143,11 +1149,12 @@ export class ReservationsService {
           })
           .catch((err) => console.error('[cancelByClient] Partner notif error:', err));
       }
-      if (partner?.email) {
+      const partnerEmail = (partner?.email || partner?.user?.email || '').trim().toLowerCase();
+      if (partnerEmail) {
         this.emailService
           .sendPartnerStaffActionNotice({
-            email: partner.email,
-            partnerName: partner.fullName || partner.legalName || undefined,
+            email: partnerEmail,
+            partnerName: partner?.fullName || partner?.legalName || undefined,
             itemTitle: title,
             actionLabel: 'Réservation annulée par le client',
             detail: 'Le client a annulé sa demande. Les dates sont de nouveau libres.',
