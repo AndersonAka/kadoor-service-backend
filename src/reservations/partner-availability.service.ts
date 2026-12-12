@@ -37,10 +37,20 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
 
   private async resolvePartnerContact(partnerId: string | null | undefined) {
     if (!partnerId) return null;
-    return this.prisma.partner.findUnique({
+    const partner = await this.prisma.partner.findUnique({
       where: { id: partnerId },
-      select: { id: true, userId: true, email: true, fullName: true, legalName: true },
+      select: {
+        id: true,
+        userId: true,
+        email: true,
+        fullName: true,
+        legalName: true,
+        user: { select: { email: true } },
+      },
     });
+    if (!partner) return null;
+    const email = (partner.email || partner.user?.email || '').trim().toLowerCase() || null;
+    return { ...partner, email };
   }
 
   private fireEmail(promise: Promise<void>, label: string) {
@@ -157,6 +167,10 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
           clientName: clientLabel,
         }),
         'availability request → partner',
+      );
+    } else {
+      this.logger.warn(
+        `Email partenaire non envoyé (pas d’adresse) — partnerId=${partnerId || 'n/a'} booking=${booking.id}`,
       );
     }
     this.fireEmail(

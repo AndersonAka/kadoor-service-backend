@@ -544,14 +544,25 @@ export class EmailService {
 </body></html>`;
   }
 
-  /** Email admin (ADMIN_EMAIL) — ignore silencieusement si non configuré. */
+  /** Destinataires admin : ADMIN_EMAIL (une adresse ou liste séparée par des virgules). */
+  private resolveAdminEmails(): string[] {
+    const raw = this.configService.get<string>('ADMIN_EMAIL') || '';
+    return raw
+      .split(',')
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean);
+  }
+
+  /** Email admin (ADMIN_EMAIL) — ignore avec warning fort si non configuré. */
   async sendAdminAlert(subject: string, htmlBody: string, preheader?: string): Promise<void> {
-    const adminEmail = this.configService.get<string>('ADMIN_EMAIL');
-    if (!adminEmail) {
-      this.logger.warn('ADMIN_EMAIL non configuré — alerte admin non envoyée');
+    const admins = this.resolveAdminEmails();
+    if (admins.length === 0) {
+      this.logger.error(
+        'ADMIN_EMAIL non configuré en environnement — alerte admin non envoyée. Définir ADMIN_EMAIL=kadoorservice@gmail.com',
+      );
       return;
     }
-    await this.sendEmail(adminEmail, subject, this.wrapSimpleEmail(htmlBody), preheader);
+    await this.sendEmail(admins, subject, this.wrapSimpleEmail(htmlBody), preheader);
   }
 
   private wrapSimpleEmail(innerHtml: string): string {
@@ -773,24 +784,36 @@ export class EmailService {
     html: string,
     preheader?: string,
   ): Promise<void> {
-    const recipients = Array.isArray(to) ? to : [to];
+    const recipients = (Array.isArray(to) ? to : [to])
+      .map((e) => (e || '').trim().toLowerCase())
+      .filter(Boolean);
+
+    if (recipients.length === 0) {
+      this.logger.warn(`sendEmail ignoré (destinataire vide): "${subject}"`);
+      return;
+    }
 
     try {
       const result = await this.oneSignalService.sendEmail({
         includeEmailTokens: recipients,
         subject,
         body: html,
-        fromName: this.fromName,
-        fromAddress: this.fromAddress,
+        fromName: this.fromName?.trim(),
+        fromAddress: this.fromAddress?.trim(),
         preheader,
         includeUnsubscribed: true,
       });
 
-      if (result) {
-        this.logger.log(`Email sent: "${subject}" to ${recipients.join(', ')}`);
+      if (result?.id) {
+        this.logger.log(`Email sent: "${subject}" to ${recipients.join(', ')} (id=${result.id})`);
+      } else {
+        this.logger.warn(
+          `Email non délivré (pas d’id OneSignal): "${subject}" → ${recipients.join(', ')}`,
+        );
       }
     } catch (error) {
       this.logger.error(`Failed to send email "${subject}" to ${recipients.join(', ')}`, error);
+      throw error;
     }
   }
 
