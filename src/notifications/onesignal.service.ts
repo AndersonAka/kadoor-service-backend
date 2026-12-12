@@ -11,6 +11,16 @@ type OneSignalEmailApiResult = {
   [key: string]: unknown;
 };
 
+type EmailSubResolved = {
+  email: string;
+  ok: boolean;
+  detail: string;
+  subscriptionId?: string;
+  enabled?: boolean;
+  onesignalId?: string;
+  externalId: string;
+};
+
 @Injectable()
 export class OneSignalService {
   private readonly logger = new Logger(OneSignalService.name);
@@ -92,74 +102,181 @@ export class OneSignalService {
     }
   }
 
+  private authHeaders(): Record<string, string> {
+    return {
+      'Content-Type': 'application/json',
+      Authorization: `Key ${this.restApiKey}`,
+      Accept: 'application/json',
+    };
+  }
+
   /**
-   * Crée / réactive une subscription Email via REST (logs complets).
+   * Valide / rattache une adresse Email OneSignal comme pour un client inscrit :
+   * external_id = User.id (recommandé) sinon fallback `email:adresse`.
    */
-  async ensureEmailSubscription(email: string): Promise<{ ok: boolean; detail: string }> {
+  async ensureEmailSubscription(
+    email: string,
+    preferredExternalId?: string,
+  ): Promise<EmailSubResolved> {
     const normalized = (email || '').trim().toLowerCase();
+    const externalId = (preferredExternalId || '').trim() || `email:${normalized}`;
     if (!normalized) {
-      return { ok: false, detail: 'email vide' };
+      return { email: '', ok: false, detail: 'email vide', externalId };
     }
     if (!this.isConfigured) {
-      return { ok: false, detail: 'OneSignal non configuré' };
+      return { email: normalized, ok: false, detail: 'OneSignal non configuré', externalId };
     }
 
-    const externalId = `email:${normalized}`;
-    const payload = {
-      identity: { external_id: externalId },
-      subscriptions: [
-        {
-          type: 'Email',
-          token: normalized,
-          enabled: true,
-        },
-      ],
-    };
-
-    this.logger.log(`[EmailDiag] ensureSubscription START email=${normalized} externalId=${externalId}`);
+    this.logger.log(
+      `[EmailDiag] ensureSubscription START email=${normalized} externalId=${externalId} (validation auto type client)`,
+    );
 
     try {
-      const response = await fetch(`https://api.onesignal.com/apps/${this.appId}/users`, {
+      // Même schéma que sendWelcomeEmail : identity = User.id + subscription Email enabled
+      const createRes = await fetch(`https://api.onesignal.com/apps/${this.appId}/users`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Key ${this.restApiKey}`,
-          Accept: 'application/json',
-        },
-        body: JSON.stringify(payload),
+        headers: this.authHeaders(),
+        body: JSON.stringify({
+          identity: { external_id: externalId },
+          subscriptions: [{ type: 'Email', token: normalized, enabled: true }],
+          properties: {
+            tags: {
+              source: 'kadoor_auto_validate',
+              email: normalized,
+            },
+          },
+        }),
       });
+      const createRaw = await createRes.text();
+      this.logger.log(
+        `[EmailDiag] ensureSubscription createUser HTTP=${createRes.status} email=${normalized} externalId=${externalId} body=${createRaw.slice(0, 500)}`,
+      );
 
-      const rawText = await response.text();
-      let parsed: unknown = rawText;
-      try {
-        parsed = rawText ? JSON.parse(rawText) : null;
-      } catch {
-        /* garder texte brut */
+      // Lire le profil pour obtenir le vrai subscription_id Email
+      let resolved = await this.resolveEmailSubscription(normalized, externalId);
+
+      // Si l’identité User.id n’a pas encore la sub Email, tenter le fallback email:…
+      if (!resolved.subscriptionId && externalId !== `email:${normalized}`) {
+        this.logger.warn(
+          `[EmailDiag] Pas de sub Email sur ${externalId} — tentative fallback email:${normalized}`,
+        );
+        await fetch(`https://api.onesignal.com/apps/${this.appId}/users`, {
+          method: 'POST',
+          headers: this.authHeaders(),
+          body: JSON.stringify({
+            identity: { external_id: `email:${normalized}` },
+            subscriptions: [{ type: 'Email', token: normalized, enabled: true }],
+          }),
+        });
+        resolved = await this.resolveEmailSubscription(normalized, `email:${normalized}`);
       }
 
-      if (!response.ok) {
-        const detail = `HTTP ${response.status} body=${rawText.slice(0, 500)}`;
-        this.logger.error(`[EmailDiag] ensureSubscription FAIL email=${normalized} | ${detail}`);
-        return { ok: false, detail };
+      if (resolved.subscriptionId && resolved.enabled === false) {
+        await this.forceEnableSubscription(resolved.subscriptionId, normalized);
+        resolved.enabled = true;
+        resolved.detail = `${resolved.detail}; re-enabled`;
       }
 
-      const onesignalId =
-        (parsed as { identity?: { onesignal_id?: string } })?.identity?.onesignal_id ||
-        (parsed as { onesignal_id?: string })?.onesignal_id ||
-        'n/a';
-      const detail = `OK onesignal_id=${onesignalId}`;
-      this.logger.log(`[EmailDiag] ensureSubscription OK email=${normalized} | ${detail}`);
-      return { ok: true, detail };
+      this.logger.log(
+        `[EmailDiag] ensureSubscription RESOLVED email=${normalized} subId=${resolved.subscriptionId || 'ABSENT'} enabled=${resolved.enabled ?? 'n/a'} onesignalId=${resolved.onesignalId || 'n/a'} externalId=${resolved.externalId} detail=${resolved.detail}`,
+      );
+      return resolved;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       this.logger.error(`[EmailDiag] ensureSubscription EXCEPTION email=${normalized} | ${msg}`);
-      return { ok: false, detail: msg };
+      return { email: normalized, ok: false, detail: msg, externalId };
+    }
+  }
+
+  private async resolveEmailSubscription(
+    email: string,
+    externalId: string,
+  ): Promise<EmailSubResolved> {
+    const url = `https://api.onesignal.com/apps/${this.appId}/users/by/external_id/${encodeURIComponent(externalId)}`;
+    const response = await fetch(url, { method: 'GET', headers: this.authHeaders() });
+    const raw = await response.text();
+    if (!response.ok) {
+      return {
+        email,
+        ok: false,
+        detail: `viewUser HTTP ${response.status} ${raw.slice(0, 300)}`,
+        externalId,
+      };
+    }
+
+    let data: any = {};
+    try {
+      data = raw ? JSON.parse(raw) : {};
+    } catch {
+      return { email, ok: false, detail: 'viewUser JSON invalide', externalId };
+    }
+
+    const onesignalId = data?.identity?.onesignal_id as string | undefined;
+    const subscriptions: any[] = Array.isArray(data?.subscriptions) ? data.subscriptions : [];
+    const emailSubs = subscriptions.filter(
+      (s) =>
+        String(s?.type || '').toLowerCase() === 'email' &&
+        String(s?.token || '').toLowerCase() === email,
+    );
+    const emailSub = emailSubs[0];
+
+    this.logger.log(
+      `[EmailDiag] viewUser email=${email} subs=${subscriptions.length} emailSubs=${emailSubs.length} ` +
+        `dump=${JSON.stringify(
+          emailSubs.map((s) => ({
+            id: s.id,
+            enabled: s.enabled,
+            token: s.token,
+            notification_types: s.notification_types,
+          })),
+        )}`,
+    );
+
+    if (!emailSub?.id) {
+      return {
+        email,
+        ok: false,
+        detail: `aucune subscription Email sur ${externalId}`,
+        onesignalId,
+        externalId,
+      };
+    }
+
+    return {
+      email,
+      ok: true,
+      detail: `subId=${emailSub.id} enabled=${emailSub.enabled}`,
+      subscriptionId: String(emailSub.id),
+      enabled: Boolean(emailSub.enabled),
+      onesignalId,
+      externalId,
+    };
+  }
+
+  private async forceEnableSubscription(subscriptionId: string, email: string): Promise<void> {
+    try {
+      const response = await fetch(
+        `https://api.onesignal.com/apps/${this.appId}/subscriptions/${subscriptionId}`,
+        {
+          method: 'PATCH',
+          headers: this.authHeaders(),
+          body: JSON.stringify({ subscription: { enabled: true, token: email } }),
+        },
+      );
+      const raw = await response.text();
+      this.logger.log(
+        `[EmailDiag] forceEnable subId=${subscriptionId} email=${email} HTTP=${response.status} body=${raw.slice(0, 300)}`,
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`[EmailDiag] forceEnable EXCEPTION subId=${subscriptionId} | ${msg}`);
     }
   }
 
   /**
-   * Envoie un email via l’API Email OneSignal (`?c=email`).
-   * Logs diagnostiques complets : destinataires, stratégie, HTTP, recipients, errors.
+   * Envoie un email via OneSignal avec fallback de ciblage :
+   * subscription_ids → email_to → include_email_tokens → aliases.
+   * Vérifie ensuite les stats DELIVERY (successful).
    */
   async sendEmail(dto: SendEmailDto): Promise<OneSignal.CreateNotificationSuccessResponse | null> {
     if (!this.isConfigured) {
@@ -181,149 +298,139 @@ export class OneSignalService {
     }
 
     try {
-      const ensureResults = await Promise.all(
-        tokens.map(async (email) => {
-          const r = await this.ensureEmailSubscription(email);
-          return { email, ...r };
-        }),
+      const externalMap = dto.emailExternalIds || {};
+      const resolved = await Promise.all(
+        tokens.map((email) =>
+          this.ensureEmailSubscription(email, externalMap[email] || externalMap[email.toLowerCase()]),
+        ),
       );
       this.logger.log(
-        `[EmailDiag] ensureSubscriptions résumé: ${ensureResults
-          .map((r) => `${r.email}=${r.ok ? 'OK' : 'FAIL'}(${r.detail})`)
+        `[EmailDiag] ensureSubscriptions résumé: ${resolved
+          .map(
+            (r) =>
+              `${r.email}=${r.ok ? 'OK' : 'FAIL'}(ext=${r.externalId},sub=${r.subscriptionId || 'n/a'},enabled=${r.enabled ?? 'n/a'})`,
+          )
           .join(' ; ')}`,
       );
 
-      // Stratégie 1 : email_to (API Email officielle)
-      const primary = await this.postEmailNotification(
-        {
-          email_to: tokens,
-          include_email_tokens: undefined,
-        },
-        dto,
-        'email_to',
-      );
+      const subscriptionIds = resolved
+        .map((r) => r.subscriptionId)
+        .filter((id): id is string => Boolean(id));
+      const externalIds = resolved.map((r) => r.externalId);
 
-      if (this.isSuccessfulDelivery(primary.result)) {
-        await this.logDeliveryStats(primary.result!.id!, tokens, dto.subject);
-        return primary.result as OneSignal.CreateNotificationSuccessResponse;
+      const strategies: Array<{
+        name: string;
+        targeting: Record<string, unknown>;
+      }> = [];
+
+      if (subscriptionIds.length > 0) {
+        strategies.push({
+          name: 'include_subscription_ids',
+          targeting: { include_subscription_ids: subscriptionIds },
+        });
       }
-
-      this.logger.warn(
-        `[EmailDiag] Stratégie email_to insuffisante (recipients=${primary.result?.recipients ?? 'n/a'} id=${primary.result?.id || 'vide'}) — retry include_email_tokens`,
-      );
-
-      // Stratégie 2 : include_email_tokens (legacy transactional)
-      const fallback = await this.postEmailNotification(
-        {
-          email_to: undefined,
-          include_email_tokens: tokens,
+      strategies.push({ name: 'email_to', targeting: { email_to: tokens } });
+      strategies.push({
+        name: 'include_email_tokens',
+        targeting: { include_email_tokens: tokens },
+      });
+      strategies.push({
+        name: 'include_aliases',
+        targeting: {
+          include_aliases: { external_id: externalIds },
+          target_channel: 'email',
         },
-        dto,
-        'include_email_tokens',
-      );
+      });
 
-      if (this.isSuccessfulDelivery(fallback.result)) {
-        await this.logDeliveryStats(fallback.result!.id!, tokens, dto.subject);
-        return fallback.result as OneSignal.CreateNotificationSuccessResponse;
-      }
+      let lastResult: OneSignalEmailApiResult | null = null;
 
-      const lastId = fallback.result?.id || primary.result?.id;
-      if (lastId) {
-        await this.logDeliveryStats(lastId, tokens, dto.subject);
+      for (const strategy of strategies) {
+        const posted = await this.postEmailNotification(strategy.targeting, dto, strategy.name);
+        lastResult = posted.result;
+        if (!posted.result?.id) {
+          this.logger.warn(`[EmailDiag] strategy=${strategy.name} sans id — suivante`);
+          continue;
+        }
+
+        const stats = await this.fetchDeliveryStats(posted.result.id);
+        this.logDeliverySummary(posted.result.id, tokens, stats);
+
+        if ((stats?.successful ?? 0) > 0) {
+          this.logger.log(
+            `[EmailDiag] SUCCÈS RÉEL strategy=${strategy.name} id=${posted.result.id} successful=${stats?.successful}`,
+          );
+          return posted.result as OneSignal.CreateNotificationSuccessResponse;
+        }
+
+        this.logger.warn(
+          `[EmailDiag] strategy=${strategy.name} id=${posted.result.id} successful=0 — tentative suivante`,
+        );
       }
 
       this.logger.error(
-        `[EmailDiag] ÉCHEC FINAL subject="${dto.subject}" to=[${tokens.join(' | ')}] ` +
-          `email_to=${JSON.stringify(primary.result)} | tokens=${JSON.stringify(fallback.result)}`,
+        `[EmailDiag] ÉCHEC FINAL subject="${dto.subject}" to=[${tokens.join(' | ')}] last=${JSON.stringify(lastResult)}`,
       );
-      return (fallback.result || primary.result) as OneSignal.CreateNotificationSuccessResponse | null;
+      return lastResult as OneSignal.CreateNotificationSuccessResponse | null;
     } catch (error) {
-      this.logger.error(
-        `[EmailDiag] sendEmail EXCEPTION to=[${tokens.join(' | ')}]`,
-        error,
-      );
+      this.logger.error(`[EmailDiag] sendEmail EXCEPTION to=[${tokens.join(' | ')}]`, error);
       return null;
     }
   }
 
-  private isSuccessfulDelivery(result: OneSignalEmailApiResult | null): boolean {
-    if (!result?.id) return false;
-    // Si OneSignal renvoie recipients, exiger > 0 ; sinon accepter id non vide
-    if (typeof result.recipients === 'number') {
-      return result.recipients > 0;
-    }
-    return true;
-  }
-
-  /**
-   * Après acceptation API, OneSignal peut encore afficher 0 destinataire
-   * (suppression, bounce, from non vérifié). On interroge View Message.
-   */
-  private async logDeliveryStats(
-    messageId: string,
-    tokens: string[],
-    subject: string,
-  ): Promise<void> {
+  private async fetchDeliveryStats(messageId: string): Promise<{
+    successful?: number;
+    failed?: number;
+    errored?: number;
+    remaining?: number;
+    received?: number;
+    suppressed?: number;
+    bounced?: number;
+    unsubscribed?: number;
+    rawEmail?: Record<string, unknown>;
+  } | null> {
     try {
-      // Laisser OneSignal finaliser le ciblage / la file
       await new Promise((r) => setTimeout(r, 2500));
-
       const url = `https://api.onesignal.com/notifications/${messageId}?app_id=${encodeURIComponent(this.appId)}`;
-      const response = await fetch(url, {
-        method: 'GET',
-        headers: {
-          Authorization: `Key ${this.restApiKey}`,
-          Accept: 'application/json',
-        },
-      });
+      const response = await fetch(url, { method: 'GET', headers: this.authHeaders() });
       const rawText = await response.text();
-      let data: Record<string, any> = {};
-      try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        this.logger.warn(
-          `[EmailDiag] DELIVERY stats non-JSON id=${messageId} HTTP=${response.status} raw=${rawText.slice(0, 400)}`,
-        );
-        return;
-      }
-
+      const data = rawText ? JSON.parse(rawText) : {};
       const emailStats = data?.platform_delivery_stats?.email || {};
-      const summary = {
-        successful: data.successful ?? emailStats.successful,
-        failed: data.failed ?? emailStats.failed,
-        errored: data.errored ?? emailStats.errored,
+      return {
+        successful: Number(data.successful ?? emailStats.successful ?? 0),
+        failed: Number(data.failed ?? emailStats.failed ?? 0),
+        errored: Number(data.errored ?? emailStats.errored ?? 0),
         remaining: data.remaining ?? emailStats.remaining,
-        received: data.received ?? emailStats.received,
-        converted: data.converted ?? emailStats.converted,
-        suppressed: emailStats.suppressed,
-        bounced: emailStats.bounced,
-        unsubscribed: emailStats.unsubscribed,
-        include_player_ids: data.include_player_ids,
-        email_to: data.email_to,
-        include_email_tokens: data.include_email_tokens,
-        contents_subject: data.email_subject || subject,
+        received: Number(data.received ?? emailStats.received ?? 0),
+        suppressed: Number(emailStats.suppressed ?? 0),
+        bounced: Number(emailStats.bounced ?? 0),
+        unsubscribed: Number(emailStats.unsubscribed ?? 0),
+        rawEmail: emailStats,
       };
-
-      const delivered =
-        Number(summary.successful || 0) + Number(summary.received || 0);
-      const level =
-        delivered > 0 ? 'log' : response.ok ? 'warn' : 'error';
-
-      this.logger[level](
-        `[EmailDiag] DELIVERY id=${messageId} to=[${tokens.join(' | ')}] ` +
-          `successful=${summary.successful ?? 'n/a'} received=${summary.received ?? 'n/a'} ` +
-          `failed=${summary.failed ?? 'n/a'} errored=${summary.errored ?? 'n/a'} remaining=${summary.remaining ?? 'n/a'} ` +
-          `suppressed=${summary.suppressed ?? 'n/a'} bounced=${summary.bounced ?? 'n/a'} unsubscribed=${summary.unsubscribed ?? 'n/a'} ` +
-          `email_to=${JSON.stringify(summary.email_to || null)} rawStats=${JSON.stringify(emailStats).slice(0, 500)}`,
-      );
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       this.logger.warn(`[EmailDiag] DELIVERY stats EXCEPTION id=${messageId} | ${msg}`);
+      return null;
     }
   }
 
+  private logDeliverySummary(
+    messageId: string,
+    tokens: string[],
+    stats: Awaited<ReturnType<OneSignalService['fetchDeliveryStats']>>,
+  ) {
+    if (!stats) return;
+    const delivered = (stats.successful || 0) + (stats.received || 0);
+    const level = delivered > 0 ? 'log' : 'warn';
+    this.logger[level](
+      `[EmailDiag] DELIVERY id=${messageId} to=[${tokens.join(' | ')}] ` +
+        `successful=${stats.successful} received=${stats.received} failed=${stats.failed} errored=${stats.errored} ` +
+        `remaining=${stats.remaining ?? 'n/a'} suppressed=${stats.suppressed} bounced=${stats.bounced} unsubscribed=${stats.unsubscribed} ` +
+        `rawStats=${JSON.stringify(stats.rawEmail || {}).slice(0, 500)}`,
+    );
+  }
+
   private async postEmailNotification(
-    targeting: { email_to?: string[]; include_email_tokens?: string[] },
+    targeting: Record<string, unknown>,
     dto: SendEmailDto,
     strategy: string,
   ): Promise<{ ok: boolean; result: OneSignalEmailApiResult | null }> {
@@ -333,12 +440,9 @@ export class OneSignalService {
       email_body: dto.body,
       include_unsubscribed:
         dto.includeUnsubscribed !== undefined ? dto.includeUnsubscribed : true,
+      ...targeting,
     };
 
-    if (targeting.email_to) body.email_to = targeting.email_to;
-    if (targeting.include_email_tokens) {
-      body.include_email_tokens = targeting.include_email_tokens;
-    }
     if (dto.fromName) body.email_from_name = dto.fromName;
     if (dto.fromAddress) body.email_from_address = dto.fromAddress;
     if (dto.preheader) body.email_preheader = dto.preheader;
@@ -356,11 +460,7 @@ export class OneSignalService {
 
     const response = await fetch('https://api.onesignal.com/notifications?c=email', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Key ${this.restApiKey}`,
-        Accept: 'application/json',
-      },
+      headers: this.authHeaders(),
       body: JSON.stringify(body),
     });
 
@@ -375,38 +475,14 @@ export class OneSignalService {
       return { ok: false, result: null };
     }
 
-    const recipients = result?.recipients;
-    const id = result?.id || '';
-    const errors = result?.errors;
-    const invalid = result?.invalid_email_tokens;
-
     this.logger.log(
-      `[EmailDiag] RESPONSE strategy=${strategy} HTTP=${response.status} id=${id || '(vide)'} recipients=${recipients ?? 'n/a'} ` +
-        `invalid_email_tokens=${JSON.stringify(invalid || null)} errors=${JSON.stringify(errors || null)} raw=${rawText.slice(0, 600)}`,
+      `[EmailDiag] RESPONSE strategy=${strategy} HTTP=${response.status} id=${result?.id || '(vide)'} ` +
+        `recipients=${result?.recipients ?? 'n/a'} errors=${JSON.stringify(result?.errors || null)} raw=${rawText.slice(0, 600)}`,
     );
 
-    if (!response.ok) {
-      this.logger.error(`[EmailDiag] HTTP error strategy=${strategy} | ${rawText.slice(0, 600)}`);
+    if (!response.ok || !result?.id) {
       return { ok: false, result };
     }
-
-    if (!id) {
-      this.logger.warn(
-        `[EmailDiag] Message non créé (id vide = 0 destinataire éligible) strategy=${strategy}`,
-      );
-      return { ok: false, result };
-    }
-
-    if (typeof recipients === 'number' && recipients === 0) {
-      this.logger.warn(
-        `[EmailDiag] Message créé mais recipients=0 strategy=${strategy} id=${id}`,
-      );
-      return { ok: false, result };
-    }
-
-    this.logger.log(
-      `[EmailDiag] SUCCÈS strategy=${strategy} id=${id} recipients=${recipients ?? 'inconnu'}`,
-    );
     return { ok: true, result };
   }
 

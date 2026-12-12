@@ -1,10 +1,11 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { OneSignalService } from '../notifications/onesignal.service';
+import { PrismaService } from '../prisma/prisma.service';
 import * as handlebars from 'handlebars';
 
 @Injectable()
-export class EmailService {
+export class EmailService implements OnModuleInit {
   private readonly logger = new Logger(EmailService.name);
   private readonly fromName: string;
   private readonly fromAddress: string;
@@ -13,20 +14,76 @@ export class EmailService {
   constructor(
     private readonly oneSignalService: OneSignalService,
     private readonly configService: ConfigService,
+    private readonly prisma: PrismaService,
   ) {
     this.fromName = (this.configService.get<string>('EMAIL_FROM_NAME') || 'KADOOR SERVICE').trim();
     this.fromAddress = (
-      this.configService.get<string>('EMAIL_FROM_ADDRESS') || 'no-reply@mail.kadoorservice.com'
+      this.configService.get<string>('EMAIL_FROM_ADDRESS') || 'no-reply@kadoorservice.com'
     ).trim();
     this.frontendUrl = (this.configService.get<string>('FRONTEND_URL') || 'http://localhost:3000').trim();
+    this.logger.log(`[EmailDiag] Expéditeur email: ${this.fromName} <${this.fromAddress}>`);
+  }
 
-    if (!this.fromAddress.includes('@mail.kadoorservice.com')) {
+  /**
+   * Au démarrage : valide ADMIN_EMAIL (+ comptes staff associés) dans OneSignal
+   * comme le welcome client (external_id = User.id).
+   */
+  async onModuleInit() {
+    try {
+      const admins = this.resolveAdminEmails();
+      for (const email of admins) {
+        const externalId = await this.resolveOnesignalExternalId(email);
+        const result = await this.oneSignalService.ensureEmailSubscription(email, externalId);
+        this.logger.log(
+          `[EmailDiag] Bootstrap validate admin ${email} → ext=${externalId} ok=${result.ok} sub=${result.subscriptionId || 'n/a'}`,
+        );
+      }
+
+      // Partenaires / staff ayant un User : pré-valider les emails connus (échantillon utile)
+      const staff = await this.prisma.user.findMany({
+        where: {
+          role: { in: ['ADMIN', 'MANAGER', 'COMMERCIAL', 'RENTAL_PARTNER', 'MERCHANT'] },
+        },
+        select: { id: true, email: true, role: true },
+        take: 50,
+      });
+      for (const u of staff) {
+        const email = (u.email || '').trim().toLowerCase();
+        if (!email) continue;
+        const result = await this.oneSignalService.ensureEmailSubscription(email, u.id);
+        this.logger.log(
+          `[EmailDiag] Bootstrap validate ${u.role} ${email} → ext=${u.id} ok=${result.ok} sub=${result.subscriptionId || 'n/a'}`,
+        );
+      }
+    } catch (error) {
       this.logger.warn(
-        `[EmailDiag] EMAIL_FROM_ADDRESS="${this.fromAddress}" — domaine expéditeur attendu: no-reply@mail.kadoorservice.com (domaine OneSignal/LWS vérifié). Un From incorrect peut donner 0 destinataire / bounce.`,
+        `[EmailDiag] Bootstrap validate OneSignal échoué (non bloquant): ${
+          error instanceof Error ? error.message : String(error)
+        }`,
       );
-    } else {
-      this.logger.log(`[EmailDiag] Expéditeur email OK: ${this.fromName} <${this.fromAddress}>`);
     }
+  }
+
+  /** Lie une adresse au User.id Kadoor (même modèle que le client welcome). */
+  private async resolveOnesignalExternalId(email: string): Promise<string> {
+    const normalized = (email || '').trim().toLowerCase();
+    if (!normalized) return `email:unknown`;
+
+    const user = await this.prisma.user.findFirst({
+      where: { email: { equals: normalized, mode: 'insensitive' } },
+      select: { id: true, role: true },
+    });
+    if (user?.id) {
+      this.logger.log(
+        `[EmailDiag] email=${normalized} → User.id=${user.id} role=${user.role} (validation type client)`,
+      );
+      return user.id;
+    }
+
+    this.logger.warn(
+      `[EmailDiag] email=${normalized} sans User en base — fallback external_id=email:${normalized}`,
+    );
+    return `email:${normalized}`;
   }
 
   /**
@@ -811,9 +868,16 @@ export class EmailService {
       return;
     }
 
+    // Validation auto OneSignal : User.id comme le client (welcome)
+    const emailExternalIds: Record<string, string> = {};
+    for (const email of recipients) {
+      emailExternalIds[email] = await this.resolveOnesignalExternalId(email);
+    }
+
     try {
       const result = await this.oneSignalService.sendEmail({
         includeEmailTokens: recipients,
+        emailExternalIds,
         subject,
         body: html,
         fromName: this.fromName?.trim(),
