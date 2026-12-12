@@ -49,9 +49,11 @@ export class PartnersService {
   async create(dto: CreatePartnerDto, adminId: string) {
     this.assertRentRange(dto.monthlyRentMin, dto.monthlyRentMax);
 
+    const email = (dto.email || '').trim().toLowerCase();
+
     // Vérifier si un partenaire avec cet email existe déjà
     const existing = await this.prisma.partner.findFirst({
-      where: { email: dto.email },
+      where: { email },
     });
     if (existing) throw new ConflictException('Un partenaire avec cet email existe déjà');
 
@@ -63,12 +65,12 @@ export class PartnersService {
       // Compte utilisateur (MERCHANT ou RENTAL_PARTNER selon la catégorie) si un mot de passe est fourni
       let userId: string | undefined;
       if (hashed) {
-        const existingUser = await tx.user.findUnique({ where: { email: dto.email } });
+        const existingUser = await tx.user.findUnique({ where: { email } });
         if (existingUser) throw new ConflictException('Un compte utilisateur avec cet email existe déjà');
 
         const user = await tx.user.create({
           data: {
-            email: dto.email,
+            email,
             password: hashed,
             firstName: merchantFirstName || dto.fullName?.split(' ')[0] || dto.legalName || '',
             lastName: merchantLastName || dto.fullName?.split(' ').slice(1).join(' ') || '',
@@ -83,6 +85,7 @@ export class PartnersService {
       const created = await tx.partner.create({
         data: this.normalizeDates({
           ...rest,
+          email,
           beneficiaries: beneficiaries ? JSON.parse(JSON.stringify(beneficiaries)) : undefined,
           userId,
           createdById: adminId || undefined,
@@ -180,26 +183,36 @@ export class PartnersService {
     }
 
     const hashed = merchantPassword ? await bcrypt.hash(merchantPassword, 10) : null;
+    // Compte manquant à l'approbation → générer un mot de passe (indépendamment de createdById)
     const issueAccount =
-      dto.status === 'APPROVED' && !partner.userId && !partner.createdById && !hashed;
+      dto.status === 'APPROVED' && !partner.userId && !hashed;
     const issuedPassword = issueAccount ? this.generateTemporaryPassword() : null;
     const passwordHash = hashed || (issuedPassword ? await bcrypt.hash(issuedPassword, 10) : null);
+
+    if (typeof dto.email === 'string' && dto.email.trim()) {
+      data.email = dto.email.trim().toLowerCase();
+    }
 
     return this.prisma.$transaction(async (tx) => {
       // Réinitialisation du mot de passe (ou création du compte s'il n'existait pas encore)
       if (passwordHash) {
+        const accountEmail = (data.email || partner.email || '').trim().toLowerCase();
         if (partner.userId) {
           await tx.user.update({
             where: { id: partner.userId },
-            data: { password: passwordHash, mustChangePassword: true },
+            data: {
+              password: passwordHash,
+              mustChangePassword: true,
+              email: accountEmail,
+            },
           });
         } else {
-          const existingUser = await tx.user.findUnique({ where: { email: partner.email } });
+          const existingUser = await tx.user.findUnique({ where: { email: accountEmail } });
           if (existingUser) throw new ConflictException('Un compte utilisateur avec cet email existe déjà');
 
           const user = await tx.user.create({
             data: {
-              email: partner.email,
+              email: accountEmail,
               password: passwordHash,
               firstName: merchantFirstName || partner.fullName?.split(' ')[0] || partner.legalName || '',
               lastName: merchantLastName || partner.fullName?.split(' ').slice(1).join(' ') || '',

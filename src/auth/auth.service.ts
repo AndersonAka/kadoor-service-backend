@@ -35,21 +35,22 @@ export class AuthService {
   ) {}
 
   async validateUser(email: string, pass: string): Promise<any> {
-    const user = await this.usersService.findByEmail(email);
+    const normalizedEmail = (email || '').trim().toLowerCase();
+    const user = await this.usersService.findByEmail(normalizedEmail);
     if (!user) {
-      console.log(`[AuthService] User not found: ${email}`);
+      console.log(`[AuthService] User not found: ${normalizedEmail}`);
       return null;
     }
     
     // Vérifier si l'utilisateur a un mot de passe (utilisateurs locaux uniquement)
     if (!user.password) {
-      console.log(`[AuthService] User ${email} registered with OAuth, cannot login with password`);
+      console.log(`[AuthService] User ${normalizedEmail} registered with OAuth, cannot login with password`);
       return null;
     }
     
     const isPasswordValid = await bcrypt.compare(pass, user.password);
     if (!isPasswordValid) {
-      console.log(`[AuthService] Invalid password for user: ${email}`);
+      console.log(`[AuthService] Invalid password for user: ${normalizedEmail}`);
       return null;
     }
 

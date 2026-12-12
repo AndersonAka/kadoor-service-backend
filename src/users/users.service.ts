@@ -22,9 +22,8 @@ export class UsersService {
   ) {}
 
   async create(createUserDto: CreateUserDto) {
-    const existingUser = await this.prisma.user.findUnique({
-      where: { email: createUserDto.email },
-    });
+    const email = (createUserDto.email || '').trim().toLowerCase();
+    const existingUser = await this.findByEmail(email);
 
     if (existingUser) {
       if (existingUser.provider === 'google' && !existingUser.password) {
@@ -42,6 +41,7 @@ export class UsersService {
     const user = await this.prisma.user.create({
       data: {
         ...createUserDto,
+        email,
         password: hashedPassword,
         provider: 'local',
       },
@@ -133,8 +133,11 @@ export class UsersService {
   }
 
   async findByEmail(email: string) {
-    return this.prisma.user.findUnique({
-      where: { email },
+    const normalized = (email || '').trim().toLowerCase();
+    // Insensible à la casse : les comptes partenaires créés avant normalisation
+    // peuvent avoir été stockés avec des majuscules.
+    return this.prisma.user.findFirst({
+      where: { email: { equals: normalized, mode: 'insensitive' } },
     });
   }
 
