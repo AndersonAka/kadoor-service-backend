@@ -54,7 +54,9 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
   }
 
   private fireEmail(promise: Promise<void>, label: string) {
-    promise.catch((err) => this.logger.error(`[Email] ${label}`, err));
+    promise
+      .then(() => this.logger.log(`[EmailDiag] fireEmail DONE — ${label}`))
+      .catch((err) => this.logger.error(`[EmailDiag] fireEmail FAIL — ${label}`, err));
   }
 
   onModuleInit() {
@@ -130,6 +132,12 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
     });
 
     const partner = await this.resolvePartnerContact(partnerId);
+    this.logger.log(
+      `[EmailDiag] notifyNewAvailabilityRequest booking=${booking.id} partnerId=${partnerId || 'n/a'} ` +
+        `partnerEmail=${partner?.email || 'ABSENT'} partnerUserId=${partner?.userId || 'n/a'} ` +
+        `clientEmail=${booking.user?.email || 'ABSENT'}`,
+    );
+
     if (partner?.userId) {
       await this.inApp.createNotification({
         type: 'RESERVATION_NEW',
@@ -143,6 +151,7 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
     }
 
     if (booking.user?.email) {
+      this.logger.log(`[EmailDiag] → enqueue client email ${booking.user.email}`);
       this.fireEmail(
         this.email.sendAvailabilityRequestReceivedClient({
           email: booking.user.email,
@@ -154,8 +163,11 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
         }),
         'availability request → client',
       );
+    } else {
+      this.logger.warn(`[EmailDiag] client sans email — booking=${booking.id}`);
     }
     if (partner?.email) {
+      this.logger.log(`[EmailDiag] → enqueue partner email ${partner.email}`);
       this.fireEmail(
         this.email.sendAvailabilityRequestToPartner({
           email: partner.email,
@@ -170,9 +182,10 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
       );
     } else {
       this.logger.warn(
-        `Email partenaire non envoyé (pas d’adresse) — partnerId=${partnerId || 'n/a'} booking=${booking.id}`,
+        `[EmailDiag] Email partenaire non envoyé (pas d’adresse) — partnerId=${partnerId || 'n/a'} booking=${booking.id}`,
       );
     }
+    this.logger.log(`[EmailDiag] → enqueue admin alert (ADMIN_EMAIL)`);
     this.fireEmail(
       this.email.sendAvailabilityRequestToAdmin({
         itemTitle: title,

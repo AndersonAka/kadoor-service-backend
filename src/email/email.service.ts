@@ -555,10 +555,14 @@ export class EmailService {
 
   /** Email admin (ADMIN_EMAIL) — ignore avec warning fort si non configuré. */
   async sendAdminAlert(subject: string, htmlBody: string, preheader?: string): Promise<void> {
+    const raw = this.configService.get<string>('ADMIN_EMAIL') || '';
     const admins = this.resolveAdminEmails();
+    this.logger.log(
+      `[EmailDiag] sendAdminAlert subject="${subject}" ADMIN_EMAIL_raw="${raw}" resolved=[${admins.join(' | ')}]`,
+    );
     if (admins.length === 0) {
       this.logger.error(
-        'ADMIN_EMAIL non configuré en environnement — alerte admin non envoyée. Définir ADMIN_EMAIL=kadoorservice@gmail.com',
+        '[EmailDiag] ADMIN_EMAIL non configuré — alerte admin non envoyée. Définir ADMIN_EMAIL=kadoorservice@gmail.com',
       );
       return;
     }
@@ -788,8 +792,12 @@ export class EmailService {
       .map((e) => (e || '').trim().toLowerCase())
       .filter(Boolean);
 
+    this.logger.log(
+      `[EmailDiag] EmailService.sendEmail subject="${subject}" recipients=[${recipients.join(' | ')}] fromName="${this.fromName?.trim()}" fromAddress="${this.fromAddress?.trim()}" htmlChars=${html?.length || 0}`,
+    );
+
     if (recipients.length === 0) {
-      this.logger.warn(`sendEmail ignoré (destinataire vide): "${subject}"`);
+      this.logger.warn(`[EmailDiag] sendEmail ignoré (destinataire vide): "${subject}"`);
       return;
     }
 
@@ -804,15 +812,21 @@ export class EmailService {
         includeUnsubscribed: true,
       });
 
-      if (result?.id) {
-        this.logger.log(`Email sent: "${subject}" to ${recipients.join(', ')} (id=${result.id})`);
+      const anyResult = result as { id?: string; recipients?: number; errors?: unknown } | null;
+      if (anyResult?.id && (anyResult.recipients === undefined || anyResult.recipients > 0)) {
+        this.logger.log(
+          `[EmailDiag] EmailService OK "${subject}" → [${recipients.join(' | ')}] id=${anyResult.id} recipients=${anyResult.recipients ?? 'n/a'}`,
+        );
       } else {
         this.logger.warn(
-          `Email non délivré (pas d’id OneSignal): "${subject}" → ${recipients.join(', ')}`,
+          `[EmailDiag] EmailService KO "${subject}" → [${recipients.join(' | ')}] id=${anyResult?.id || 'vide'} recipients=${anyResult?.recipients ?? 'n/a'} errors=${JSON.stringify(anyResult?.errors || null)}`,
         );
       }
     } catch (error) {
-      this.logger.error(`Failed to send email "${subject}" to ${recipients.join(', ')}`, error);
+      this.logger.error(
+        `[EmailDiag] EmailService EXCEPTION "${subject}" → [${recipients.join(' | ')}]`,
+        error,
+      );
       throw error;
     }
   }
