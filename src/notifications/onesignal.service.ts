@@ -273,6 +273,23 @@ export class OneSignalService {
     }
   }
 
+  /** Supprime une identité OneSignal (subscriptions incluses) pour forcer une resouscription propre. */
+  private async deleteOnesignalIdentity(externalId: string): Promise<void> {
+    try {
+      const response = await fetch(
+        `https://api.onesignal.com/apps/${this.appId}/users/by/external_id/${encodeURIComponent(externalId)}`,
+        { method: 'DELETE', headers: this.authHeaders() },
+      );
+      const raw = await response.text();
+      this.logger.log(
+        `[EmailDiag] deleteUser externalId=${externalId} HTTP=${response.status} body=${raw.slice(0, 200)}`,
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`[EmailDiag] deleteUser EXCEPTION externalId=${externalId} | ${msg}`);
+    }
+  }
+
   /**
    * Envoie un email via OneSignal avec fallback de ciblage :
    * subscription_ids → email_to → include_email_tokens → aliases.
@@ -313,59 +330,87 @@ export class OneSignalService {
           .join(' ; ')}`,
       );
 
-      const subscriptionIds = resolved
-        .map((r) => r.subscriptionId)
-        .filter((id): id is string => Boolean(id));
-      const externalIds = resolved.map((r) => r.externalId);
-
-      const strategies: Array<{
-        name: string;
-        targeting: Record<string, unknown>;
-      }> = [];
-
-      if (subscriptionIds.length > 0) {
-        strategies.push({
-          name: 'include_subscription_ids',
-          targeting: { include_subscription_ids: subscriptionIds },
-        });
-      }
-      strategies.push({ name: 'email_to', targeting: { email_to: tokens } });
-      strategies.push({
-        name: 'include_email_tokens',
-        targeting: { include_email_tokens: tokens },
-      });
-      strategies.push({
-        name: 'include_aliases',
-        targeting: {
-          include_aliases: { external_id: externalIds },
-          target_channel: 'email',
-        },
-      });
-
       let lastResult: OneSignalEmailApiResult | null = null;
 
-      for (const strategy of strategies) {
-        const posted = await this.postEmailNotification(strategy.targeting, dto, strategy.name);
-        lastResult = posted.result;
-        if (!posted.result?.id) {
-          this.logger.warn(`[EmailDiag] strategy=${strategy.name} sans id — suivante`);
-          continue;
+      const tryStrategies = async (
+        currentResolved: EmailSubResolved[],
+        label: string,
+      ): Promise<OneSignal.CreateNotificationSuccessResponse | null> => {
+        const subIds = currentResolved
+          .map((r) => r.subscriptionId)
+          .filter((id): id is string => Boolean(id));
+        const extIds = currentResolved.map((r) => r.externalId);
+        const localStrategies: Array<{ name: string; targeting: Record<string, unknown> }> = [];
+        if (subIds.length > 0) {
+          localStrategies.push({
+            name: `${label}:include_subscription_ids`,
+            targeting: { include_subscription_ids: subIds },
+          });
         }
+        localStrategies.push({
+          name: `${label}:email_to`,
+          targeting: { email_to: tokens },
+        });
+        localStrategies.push({
+          name: `${label}:include_email_tokens`,
+          targeting: { include_email_tokens: tokens },
+        });
+        localStrategies.push({
+          name: `${label}:include_aliases`,
+          targeting: {
+            include_aliases: { external_id: extIds },
+            target_channel: 'email',
+          },
+        });
 
-        const stats = await this.fetchDeliveryStats(posted.result.id);
-        this.logDeliverySummary(posted.result.id, tokens, stats);
+        for (const strategy of localStrategies) {
+          const posted = await this.postEmailNotification(strategy.targeting, dto, strategy.name);
+          lastResult = posted.result;
+          if (!posted.result?.id) {
+            this.logger.warn(`[EmailDiag] strategy=${strategy.name} sans id — suivante`);
+            continue;
+          }
 
-        if ((stats?.successful ?? 0) > 0) {
-          this.logger.log(
-            `[EmailDiag] SUCCÈS RÉEL strategy=${strategy.name} id=${posted.result.id} successful=${stats?.successful}`,
+          const stats = await this.fetchDeliveryStats(posted.result.id);
+          this.logDeliverySummary(posted.result.id, tokens, stats);
+
+          if ((stats?.successful ?? 0) > 0) {
+            this.logger.log(
+              `[EmailDiag] SUCCÈS RÉEL strategy=${strategy.name} id=${posted.result.id} successful=${stats?.successful}`,
+            );
+            return posted.result as OneSignal.CreateNotificationSuccessResponse;
+          }
+
+          this.logger.warn(
+            `[EmailDiag] strategy=${strategy.name} id=${posted.result.id} successful=0 — tentative suivante`,
           );
-          return posted.result as OneSignal.CreateNotificationSuccessResponse;
         }
+        return null;
+      };
 
-        this.logger.warn(
-          `[EmailDiag] strategy=${strategy.name} id=${posted.result.id} successful=0 — tentative suivante`,
-        );
-      }
+      const firstTry = await tryStrategies(resolved, 'pass1');
+      if (firstTry) return firstTry;
+
+      // Réparation : supprimer les identités OneSignal liées puis recréer (subscription orpheline / cassée)
+      this.logger.warn(
+        `[EmailDiag] REPAIR — suppression/recréation OneSignal pour [${tokens.join(' | ')}]`,
+      );
+      const repaired = await Promise.all(
+        tokens.map(async (email) => {
+          const preferred =
+            externalMap[email] || externalMap[email.toLowerCase()] || `email:${email}`;
+          await this.deleteOnesignalIdentity(preferred);
+          if (preferred !== `email:${email}`) {
+            await this.deleteOnesignalIdentity(`email:${email}`);
+          }
+          // OneSignal delete est async — court délai
+          await new Promise((r) => setTimeout(r, 1500));
+          return this.ensureEmailSubscription(email, preferred);
+        }),
+      );
+
+      const secondTry = await tryStrategies(repaired, 'pass2-repair');
+      if (secondTry) return secondTry;
 
       this.logger.error(
         `[EmailDiag] ÉCHEC FINAL subject="${dto.subject}" to=[${tokens.join(' | ')}] last=${JSON.stringify(lastResult)}`,
