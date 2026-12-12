@@ -63,20 +63,39 @@ export class EmailService implements OnModuleInit {
     }
   }
 
-  /** Lie une adresse au User.id Kadoor (même modèle que le client welcome). */
+  /**
+   * Lie une adresse au User.id Kadoor (même modèle que le client welcome).
+   * Cas ADMIN_EMAIL (ex. kadoorservice@gmail.com) : pas de User login avec cet email
+   * → on rattache la subscription Email au compte ADMIN de connexion (ex. admin@…).
+   */
   private async resolveOnesignalExternalId(email: string): Promise<string> {
     const normalized = (email || '').trim().toLowerCase();
     if (!normalized) return `email:unknown`;
 
     const user = await this.prisma.user.findFirst({
       where: { email: { equals: normalized, mode: 'insensitive' } },
-      select: { id: true, role: true },
+      select: { id: true, role: true, email: true },
     });
     if (user?.id) {
       this.logger.log(
         `[EmailDiag] email=${normalized} → User.id=${user.id} role=${user.role} (validation type client)`,
       );
       return user.id;
+    }
+
+    const adminEnvEmails = this.resolveAdminEmailsFromEnv();
+    if (adminEnvEmails.includes(normalized)) {
+      const adminUser = await this.prisma.user.findFirst({
+        where: { role: 'ADMIN', isActive: true },
+        select: { id: true, email: true },
+        orderBy: { createdAt: 'asc' },
+      });
+      if (adminUser?.id) {
+        this.logger.log(
+          `[EmailDiag] ADMIN_EMAIL=${normalized} sans User login — rattaché au compte ADMIN ${adminUser.email} (id=${adminUser.id}) pour validation OneSignal`,
+        );
+        return adminUser.id;
+      }
     }
 
     this.logger.warn(
@@ -610,55 +629,26 @@ export class EmailService implements OnModuleInit {
 </body></html>`;
   }
 
-  /**
-   * Destinataires admin =
-   * 1) ADMIN_EMAIL (.env, une ou plusieurs adresses)
-   * 2) + tous les User role ADMIN en base (ex. admin@kadoorservice.com du seed)
-   *
-   * Cause fréquente : ADMIN_EMAIL=kadoorservice@gmail.com n’a pas de User →
-   * identité OneSignal orpheline → successful=0, alors que le compte seed ADMIN marche.
-   */
-  private async resolveAdminEmails(): Promise<string[]> {
+  /** Uniquement ADMIN_EMAIL (.env) — pas les emails de login fictifs (admin@…). */
+  private resolveAdminEmailsFromEnv(): string[] {
     const raw = this.configService.get<string>('ADMIN_EMAIL') || '';
-    const fromEnv = raw
+    return raw
       .split(',')
       .map((e) => e.trim().toLowerCase())
       .filter(Boolean);
-
-    let fromDb: string[] = [];
-    try {
-      const admins = await this.prisma.user.findMany({
-        where: { role: 'ADMIN', isActive: true },
-        select: { email: true },
-      });
-      fromDb = admins
-        .map((u) => (u.email || '').trim().toLowerCase())
-        .filter(Boolean);
-    } catch (error) {
-      this.logger.warn(
-        `[EmailDiag] Impossible de lire les ADMIN en base: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
-
-    const merged = [...new Set([...fromEnv, ...fromDb])];
-    for (const email of fromEnv) {
-      const user = await this.prisma.user.findFirst({
-        where: { email: { equals: email, mode: 'insensitive' } },
-        select: { id: true },
-      });
-      if (!user) {
-        this.logger.warn(
-          `[EmailDiag] ADMIN_EMAIL=${email} n’a PAS de User en base Postgres VPS. ` +
-            `OneSignal ne peut pas le valider comme un client. Les comptes ADMIN DB seront aussi notifiés: [${fromDb.join(' | ') || 'aucun'}]`,
-        );
-      }
-    }
-    return merged;
   }
 
-  /** Alerte admin : ADMIN_EMAIL + comptes ADMIN de la base (1 envoi / adresse). */
+  private async resolveAdminEmails(): Promise<string[]> {
+    const fromEnv = this.resolveAdminEmailsFromEnv();
+    if (fromEnv.length === 0) {
+      this.logger.error(
+        '[EmailDiag] ADMIN_EMAIL non configuré — aucune alerte admin ne sera envoyée.',
+      );
+    }
+    return fromEnv;
+  }
+
+  /** Alerte admin : uniquement ADMIN_EMAIL (adresse réelle de réception). */
   async sendAdminAlert(subject: string, htmlBody: string, preheader?: string): Promise<void> {
     const raw = this.configService.get<string>('ADMIN_EMAIL') || '';
     const admins = await this.resolveAdminEmails();
@@ -667,12 +657,11 @@ export class EmailService implements OnModuleInit {
     );
     if (admins.length === 0) {
       this.logger.error(
-        '[EmailDiag] Aucun destinataire admin (ADMIN_EMAIL vide et aucun User role=ADMIN).',
+        '[EmailDiag] ADMIN_EMAIL vide — alerte admin non envoyée.',
       );
       return;
     }
     const html = this.wrapSimpleEmail(htmlBody);
-    // Un envoi par adresse : une subscription cassée (ex. gmail orpheline) ne bloque pas les ADMIN DB
     for (const email of admins) {
       await this.sendEmail(email, subject, html, preheader);
     }
