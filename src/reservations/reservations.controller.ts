@@ -103,9 +103,13 @@ export class ReservationsController {
   }
 
   @Patch(':id/cancel')
-  // @UseGuards(JwtAuthGuard)
-  cancel(@Param('id') id: string) {
-    return this.reservationsService.cancel(id);
+  @UseGuards(AuthGuard('jwt'))
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Annuler sa réservation (client propriétaire)' })
+  cancel(@Param('id') id: string, @Request() req: any) {
+    const userId = req.user?.id || req.user?.userId;
+    if (!userId) throw new UnauthorizedException('Utilisateur non authentifié');
+    return this.reservationsService.cancelByClient(id, userId);
   }
 
   // ─── Payment Endpoints (GeniusPay) ───────────────────────────────────

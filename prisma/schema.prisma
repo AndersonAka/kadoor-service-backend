@@ -264,6 +264,8 @@ model Booking {
   returnTime        String?  // Heure de restitution (HH:MM)
   totalPrice        Float
   status            String   @default("PENDING") // PENDING, CONFIRMED, CANCELLED, COMPLETED
+  /// Instant de passage à CONFIRMED (paiement validé) — fenêtre d’annulation client 24 h
+  confirmedAt       DateTime?
   /// PUBLIC = parcours client ; INTERNAL = réservation posée par l'admin (occupe les dates, sans paiement)
   source            String   @default("PUBLIC")
   internalNote      String?

@@ -544,6 +544,197 @@ export class EmailService {
 </body></html>`;
   }
 
+  /** Email admin (ADMIN_EMAIL) — ignore silencieusement si non configuré. */
+  async sendAdminAlert(subject: string, htmlBody: string, preheader?: string): Promise<void> {
+    const adminEmail = this.configService.get<string>('ADMIN_EMAIL');
+    if (!adminEmail) {
+      this.logger.warn('ADMIN_EMAIL non configuré — alerte admin non envoyée');
+      return;
+    }
+    await this.sendEmail(adminEmail, subject, this.wrapSimpleEmail(htmlBody), preheader);
+  }
+
+  private wrapSimpleEmail(innerHtml: string): string {
+    return `
+      <div style="font-family:Arial,sans-serif;color:#333;max-width:600px;margin:0 auto;">
+        ${innerHtml}
+        <p style="font-size:13px;color:#666;margin-top:28px;">KADOOR SERVICE · Abidjan</p>
+      </div>`;
+  }
+
+  private bookingDatesLabel(startDate: Date | string, endDate: Date | string): string {
+    const s = new Date(startDate).toLocaleDateString('fr-FR');
+    const e = new Date(endDate).toLocaleDateString('fr-FR');
+    return `${s} → ${e}`;
+  }
+
+  /** Client : demande enregistrée, vérification disponibilité sous 24 h. */
+  async sendAvailabilityRequestReceivedClient(ctx: {
+    email: string;
+    userName?: string;
+    itemTitle: string;
+    bookingId: string;
+    startDate: Date | string;
+    endDate: Date | string;
+  }): Promise<void> {
+    const link = `${this.frontendUrl}/fr/bookings/${ctx.bookingId}`;
+    const html = this.wrapSimpleEmail(`
+      <h1 style="color:#b91c1c;font-size:22px;">Demande enregistrée</h1>
+      <p>${ctx.userName || 'Bonjour'},</p>
+      <p>Votre demande pour <strong>« ${ctx.itemTitle} »</strong> (${this.bookingDatesLabel(ctx.startDate, ctx.endDate)}) a bien été enregistrée.</p>
+      <p>Nous vérifions la disponibilité du bien et vous recontacterons sous <strong>24 heures</strong> pour la suite.</p>
+      <p><a href="${link}" style="display:inline-block;background:#b91c1c;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:bold;">Voir ma demande</a></p>
+    `);
+    await this.sendEmail(
+      ctx.email,
+      'Demande de réservation enregistrée — Kadoor Service',
+      html,
+      'Vérification de disponibilité en cours',
+    );
+  }
+
+  /** Partenaire : nouvelle demande à confirmer sous 24 h. */
+  async sendAvailabilityRequestToPartner(ctx: {
+    email: string;
+    partnerName?: string;
+    itemTitle: string;
+    bookingId: string;
+    startDate: Date | string;
+    endDate: Date | string;
+    clientName?: string;
+  }): Promise<void> {
+    const link = `${this.frontendUrl}/fr/espace-partenaire/reservations`;
+    const html = this.wrapSimpleEmail(`
+      <h1 style="color:#b91c1c;font-size:22px;">Nouvelle demande de réservation</h1>
+      <p>${ctx.partnerName || 'Bonjour'},</p>
+      <p>Une demande concerne <strong>« ${ctx.itemTitle} »</strong> (${this.bookingDatesLabel(ctx.startDate, ctx.endDate)})${ctx.clientName ? ` — client : ${ctx.clientName}` : ''}.</p>
+      <p>Merci de <strong>confirmer ou indiquer l’indisponibilité sous 24 heures</strong>.</p>
+      <p><a href="${link}" style="display:inline-block;background:#0f1f3d;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:bold;">Ouvrir mes réservations</a></p>
+    `);
+    await this.sendEmail(
+      ctx.email,
+      `Action requise — disponibilité « ${ctx.itemTitle} »`,
+      html,
+      'Confirmez la disponibilité sous 24 h',
+    );
+  }
+
+  /** Admin : nouvelle demande disponibilité. */
+  async sendAvailabilityRequestToAdmin(ctx: {
+    itemTitle: string;
+    bookingId: string;
+    startDate: Date | string;
+    endDate: Date | string;
+    clientName?: string;
+    clientEmail?: string;
+  }): Promise<void> {
+    const link = `${this.frontendUrl}/fr/admin/reservations/${ctx.bookingId}`;
+    await this.sendAdminAlert(
+      `Nouvelle demande de disponibilité — ${ctx.itemTitle}`,
+      `
+        <h1 style="color:#b91c1c;font-size:22px;">Demande de disponibilité</h1>
+        <p>Bien : <strong>« ${ctx.itemTitle} »</strong></p>
+        <p>Période : ${this.bookingDatesLabel(ctx.startDate, ctx.endDate)}</p>
+        <p>Client : ${ctx.clientName || '—'} ${ctx.clientEmail ? `(${ctx.clientEmail})` : ''}</p>
+        <p>Réf. : ${ctx.bookingId}</p>
+        <p><a href="${link}">Ouvrir dans l’admin</a></p>
+      `,
+      'Confirmation sous 24 h',
+    );
+  }
+
+  /** Client : disponible → payer sous 24 h. */
+  async sendAvailabilityConfirmedClient(ctx: {
+    email: string;
+    userName?: string;
+    itemTitle: string;
+    bookingId: string;
+    totalPrice?: number | null;
+  }): Promise<void> {
+    const link = `${this.frontendUrl}/fr/bookings/${ctx.bookingId}`;
+    const price =
+      ctx.totalPrice != null
+        ? `${Number(ctx.totalPrice).toLocaleString('fr-FR')} FCFA`
+        : null;
+    const html = this.wrapSimpleEmail(`
+      <h1 style="color:#b91c1c;font-size:22px;">Disponibilité confirmée</h1>
+      <p>${ctx.userName || 'Bonjour'},</p>
+      <p>Bonne nouvelle : <strong>« ${ctx.itemTitle} »</strong> est disponible sur vos dates.</p>
+      <p>Réglez votre réservation sous <strong>24 heures</strong>${price ? ` (${price})` : ''} pour la conserver.</p>
+      <p><a href="${link}" style="display:inline-block;background:#b91c1c;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:bold;">Payer maintenant</a></p>
+    `);
+    await this.sendEmail(
+      ctx.email,
+      'Disponibilité confirmée — payez sous 24 h',
+      html,
+      'Votre bien est disponible',
+    );
+  }
+
+  /** Client : bien indisponible / demande annulée. */
+  async sendAvailabilityRefusedClient(ctx: {
+    email: string;
+    userName?: string;
+    itemTitle: string;
+    message: string;
+  }): Promise<void> {
+    const link = `${this.frontendUrl}/fr/bookings`;
+    const html = this.wrapSimpleEmail(`
+      <h1 style="color:#b91c1c;font-size:22px;">Demande annulée</h1>
+      <p>${ctx.userName || 'Bonjour'},</p>
+      <p>${ctx.message}</p>
+      <p>Bien concerné : <strong>« ${ctx.itemTitle} »</strong>.</p>
+      <p><a href="${link}" style="display:inline-block;background:#b91c1c;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:bold;">Voir mes réservations</a></p>
+    `);
+    await this.sendEmail(ctx.email, 'Demande de réservation annulée — Kadoor Service', html);
+  }
+
+  /** Client : alternatives proposées. */
+  async sendAlternativesProposedClient(ctx: {
+    email: string;
+    userName?: string;
+    itemTitle: string;
+    bookingId: string;
+    alternativeTitles: string[];
+    proposalMessage?: string | null;
+  }): Promise<void> {
+    const link = `${this.frontendUrl}/fr/bookings/${ctx.bookingId}`;
+    const list = ctx.alternativeTitles.map((t) => `<li>${t}</li>`).join('');
+    const html = this.wrapSimpleEmail(`
+      <h1 style="color:#b91c1c;font-size:22px;">Autres options disponibles</h1>
+      <p>${ctx.userName || 'Bonjour'},</p>
+      <p><strong>« ${ctx.itemTitle} »</strong> n’est plus libre sur vos dates. Nous vous proposons :</p>
+      <ul>${list}</ul>
+      ${ctx.proposalMessage ? `<p><em>« ${ctx.proposalMessage} »</em></p>` : ''}
+      <p>Choisissez une option sous <strong>24 heures</strong> (le montant de votre demande initiale est conservé).</p>
+      <p><a href="${link}" style="display:inline-block;background:#b91c1c;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:bold;">Choisir une option</a></p>
+    `);
+    await this.sendEmail(
+      ctx.email,
+      'Options alternatives pour votre réservation — Kadoor Service',
+      html,
+      'Choisissez une alternative sous 24 h',
+    );
+  }
+
+  /** Partenaire : l’admin a confirmé / refusé / proposé à sa place. */
+  async sendPartnerStaffActionNotice(ctx: {
+    email: string;
+    partnerName?: string;
+    itemTitle: string;
+    actionLabel: string;
+    detail: string;
+  }): Promise<void> {
+    const link = `${this.frontendUrl}/fr/espace-partenaire/reservations`;
+    const html = this.wrapSimpleEmail(`
+      <h1 style="color:#b91c1c;font-size:22px;">${ctx.actionLabel}</h1>
+      <p>${ctx.partnerName || 'Bonjour'},</p>
+      <p>Concernant <strong>« ${ctx.itemTitle} »</strong> : ${ctx.detail}</p>
+      <p><a href="${link}" style="display:inline-block;background:#0f1f3d;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:bold;">Voir mes réservations</a></p>
+    `);
+    await this.sendEmail(ctx.email, `${ctx.actionLabel} — « ${ctx.itemTitle} »`, html);
+  }
+
   async sendPartnerApplicationReceived(email: string, name: string): Promise<void> {
     const safeName = name || 'Bonjour';
     const html = `

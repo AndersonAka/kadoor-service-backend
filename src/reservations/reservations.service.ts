@@ -996,7 +996,10 @@ export class ReservationsService {
 
     const booking = await this.prisma.booking.update({
       where: { id },
-      data: { status },
+      data: {
+        status,
+        ...(status === 'CONFIRMED' ? { confirmedAt: new Date() } : {}),
+      },
       include: {
         vehicle: true,
         apartment: true,
@@ -1020,10 +1023,152 @@ export class ReservationsService {
   }
 
   /**
-   * Annule une réservation
+   * Annule une réservation (admin / usage interne).
    */
   async cancel(id: string) {
     return this.updateStatus(id, 'CANCELLED');
+  }
+
+  /** Fenêtre d’annulation client après paiement / confirmation : 24 h. */
+  private static readonly CLIENT_CANCEL_HOURS_AFTER_CONFIRM = 24;
+
+  /**
+   * Annulation par le client propriétaire de la réservation.
+   * PENDING : toujours possible.
+   * CONFIRMED (payée) : uniquement dans les 24 h suivant la confirmation — passé ce délai, aucune annulation ni remboursement.
+   */
+  async cancelByClient(bookingId: string, userId: string) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        vehicle: { select: { title: true, partnerId: true } },
+        apartment: { select: { title: true, partnerId: true } },
+        user: { select: { id: true, email: true, firstName: true, lastName: true } },
+      },
+    });
+    if (!booking) throw new NotFoundException('Réservation non trouvée');
+    if (booking.userId !== userId) {
+      throw new ForbiddenException("Vous n'avez pas accès à cette réservation");
+    }
+    if (booking.source === 'INTERNAL') {
+      throw new BadRequestException('Cette réservation ne peut pas être annulée ainsi');
+    }
+    if (booking.status === 'CANCELLED') {
+      return booking;
+    }
+    if (booking.status === 'COMPLETED') {
+      throw new BadRequestException('Une réservation terminée ne peut pas être annulée');
+    }
+    if (booking.status === 'CONFIRMED') {
+      const confirmedAt = booking.confirmedAt || booking.updatedAt;
+      const deadline = new Date(
+        confirmedAt.getTime() +
+          ReservationsService.CLIENT_CANCEL_HOURS_AFTER_CONFIRM * 60 * 60 * 1000,
+      );
+      if (new Date() > deadline) {
+        throw new BadRequestException(
+          'Le délai d’annulation de 24 h après confirmation est dépassé. Aucune annulation ni remboursement n’est possible.',
+        );
+      }
+    } else if (booking.status !== 'PENDING') {
+      throw new BadRequestException('Cette réservation ne peut pas être annulée');
+    }
+
+    const updated = await this.prisma.booking.update({
+      where: { id: bookingId },
+      data: {
+        status: 'CANCELLED',
+        awaitingPartnerConfirmation: false,
+        awaitingClientChoice: false,
+        confirmationDeadline: null,
+        paymentDeadline: null,
+      },
+      include: {
+        vehicle: { select: { title: true, partnerId: true } },
+        apartment: { select: { title: true, partnerId: true } },
+        user: { select: { id: true, email: true, firstName: true, lastName: true } },
+      },
+    });
+
+    const title = updated.vehicle?.title || updated.apartment?.title || 'votre réservation';
+
+    if (updated.user?.email) {
+      this.emailService
+        .sendCancellationEmail(updated, updated.user.email)
+        .catch((err) => console.error('[cancelByClient] Cancellation email error:', err));
+    }
+    this.inAppNotifications
+      .notifyReservationCancelled(updated.userId, title, updated.id)
+      .catch((err) => console.error('[cancelByClient] In-app cancel notif error:', err));
+
+    this.inAppNotifications
+      .createNotification({
+        type: 'RESERVATION_CANCELLED',
+        titleFr: 'Annulation client',
+        titleEn: 'Client cancellation',
+        messageFr: `Le client a annulé la réservation « ${title} ».`,
+        messageEn: `The client cancelled the booking for "${title}".`,
+        link: `/admin/reservations/${bookingId}`,
+        isGlobal: true,
+      })
+      .catch((err) => console.error('[cancelByClient] Staff notif error:', err));
+
+    this.emailService
+      .sendAdminAlert(
+        `Annulation client — ${title}`,
+        `
+          <h1 style="color:#b91c1c;font-size:22px;">Annulation client</h1>
+          <p>Le client a annulé la réservation <strong>« ${title} »</strong>.</p>
+          <p>Réf. : ${bookingId}</p>
+        `,
+      )
+      .catch((err) => console.error('[cancelByClient] Admin email error:', err));
+
+    const partnerId = updated.vehicle?.partnerId || updated.apartment?.partnerId;
+    if (partnerId) {
+      const partner = await this.prisma.partner.findUnique({
+        where: { id: partnerId },
+        select: { userId: true, email: true, fullName: true, legalName: true },
+      });
+      if (partner?.userId) {
+        this.inAppNotifications
+          .createNotification({
+            type: 'RESERVATION_CANCELLED',
+            titleFr: 'Réservation annulée par le client',
+            titleEn: 'Booking cancelled by client',
+            messageFr: `Le client a annulé sa demande pour « ${title} ».`,
+            messageEn: `The client cancelled their request for "${title}".`,
+            link: `/espace-partenaire/reservations`,
+            userId: partner.userId,
+          })
+          .catch((err) => console.error('[cancelByClient] Partner notif error:', err));
+      }
+      if (partner?.email) {
+        this.emailService
+          .sendPartnerStaffActionNotice({
+            email: partner.email,
+            partnerName: partner.fullName || partner.legalName || undefined,
+            itemTitle: title,
+            actionLabel: 'Réservation annulée par le client',
+            detail: 'Le client a annulé sa demande. Les dates sont de nouveau libres.',
+          })
+          .catch((err) => console.error('[cancelByClient] Partner email error:', err));
+      }
+    }
+
+    await this.audit.record({
+      action: 'booking.cancelled_by_client',
+      entityType: 'Booking',
+      entityId: bookingId,
+      actorId: userId,
+      outcome: 'SUCCESS',
+      source: 'API',
+      summary: `Annulation client — ${title}`,
+      before: { status: booking.status },
+      after: { status: 'CANCELLED' },
+    });
+
+    return updated;
   }
 
   // ─── GeniusPay Payment Methods ─────────────────────────────────────────
@@ -1154,7 +1299,7 @@ export class ReservationsService {
 
     const updateResult = await this.prisma.booking.updateMany({
       where,
-      data: { status: 'CONFIRMED' },
+      data: { status: 'CONFIRMED', confirmedAt: new Date() },
     });
 
     const booking = await this.prisma.booking.findUnique({

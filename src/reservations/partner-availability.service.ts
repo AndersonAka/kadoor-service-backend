@@ -10,6 +10,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { InAppNotificationsService } from '../notifications/in-app-notifications.service';
+import { EmailService } from '../email/email.service';
 import { ProposeAlternativesDto } from './dto/partner-booking-actions.dto';
 
 const CONFIRMATION_HOURS = 24;
@@ -27,7 +28,24 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
   constructor(
     private prisma: PrismaService,
     private inApp: InAppNotificationsService,
+    private email: EmailService,
   ) {}
+
+  private clientName(user?: { firstName?: string | null; lastName?: string | null } | null) {
+    return `${user?.firstName || ''} ${user?.lastName || ''}`.trim() || undefined;
+  }
+
+  private async resolvePartnerContact(partnerId: string | null | undefined) {
+    if (!partnerId) return null;
+    return this.prisma.partner.findUnique({
+      where: { id: partnerId },
+      select: { id: true, userId: true, email: true, fullName: true, legalName: true },
+    });
+  }
+
+  private fireEmail(promise: Promise<void>, label: string) {
+    promise.catch((err) => this.logger.error(`[Email] ${label}`, err));
+  }
 
   onModuleInit() {
     this.timer = setInterval(() => {
@@ -62,13 +80,23 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
   async notifyPartnerAndStaffNewRequest(booking: {
     id: string;
     userId: string;
+    startDate?: Date;
+    endDate?: Date;
     vehicleId?: string | null;
     apartmentId?: string | null;
     vehicle?: { title?: string | null; partnerId?: string | null } | null;
     apartment?: { title?: string | null; partnerId?: string | null } | null;
+    user?: {
+      email?: string | null;
+      firstName?: string | null;
+      lastName?: string | null;
+    } | null;
   }) {
     const title = booking.vehicle?.title || booking.apartment?.title || 'Bien';
     const partnerId = booking.vehicle?.partnerId || booking.apartment?.partnerId;
+    const startDate = booking.startDate || new Date();
+    const endDate = booking.endDate || new Date();
+    const clientLabel = this.clientName(booking.user);
 
     await this.inApp.createNotification({
       type: 'RESERVATION_NEW',
@@ -90,23 +118,58 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
       link: `/admin/reservations/${booking.id}`,
       isGlobal: true,
     });
-    if (partnerId) {
-      const partner = await this.prisma.partner.findUnique({
-        where: { id: partnerId },
-        select: { userId: true, email: true },
+
+    const partner = await this.resolvePartnerContact(partnerId);
+    if (partner?.userId) {
+      await this.inApp.createNotification({
+        type: 'RESERVATION_NEW',
+        titleFr: 'Nouvelle demande de réservation',
+        titleEn: 'New booking request',
+        messageFr: `Une demande concerne « ${title} ». Merci de confirmer la disponibilité sous 24 h.`,
+        messageEn: `A request concerns "${title}". Please confirm availability within 24h.`,
+        link: `/espace-partenaire/reservations`,
+        userId: partner.userId,
       });
-      if (partner?.userId) {
-        await this.inApp.createNotification({
-          type: 'RESERVATION_NEW',
-          titleFr: 'Nouvelle demande de réservation',
-          titleEn: 'New booking request',
-          messageFr: `Une demande concerne « ${title} ». Merci de confirmer la disponibilité sous 24 h.`,
-          messageEn: `A request concerns "${title}". Please confirm availability within 24h.`,
-          link: `/espace-partenaire/reservations`,
-          userId: partner.userId,
-        });
-      }
     }
+
+    if (booking.user?.email) {
+      this.fireEmail(
+        this.email.sendAvailabilityRequestReceivedClient({
+          email: booking.user.email,
+          userName: clientLabel,
+          itemTitle: title,
+          bookingId: booking.id,
+          startDate,
+          endDate,
+        }),
+        'availability request → client',
+      );
+    }
+    if (partner?.email) {
+      this.fireEmail(
+        this.email.sendAvailabilityRequestToPartner({
+          email: partner.email,
+          partnerName: partner.fullName || partner.legalName || undefined,
+          itemTitle: title,
+          bookingId: booking.id,
+          startDate,
+          endDate,
+          clientName: clientLabel,
+        }),
+        'availability request → partner',
+      );
+    }
+    this.fireEmail(
+      this.email.sendAvailabilityRequestToAdmin({
+        itemTitle: title,
+        bookingId: booking.id,
+        startDate,
+        endDate,
+        clientName: clientLabel,
+        clientEmail: booking.user?.email || undefined,
+      }),
+      'availability request → admin',
+    );
   }
 
   private async assertCanManagePartnerBooking(
@@ -142,12 +205,17 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
     return booking;
   }
 
-  /** Bien indisponible sans alternative → annulation + notif client. */
+  /** Bien indisponible sans alternative → annulation + emails/notifs. */
   async refuseAvailability(bookingId: string, actor: { id: string; role?: string }) {
-    await this.assertCanManagePartnerBooking(bookingId, actor);
+    const booking = await this.assertCanManagePartnerBooking(bookingId, actor);
     return this.cancelPendingWithClientNotice(
       bookingId,
       'Le bien demandé n’est malheureusement pas disponible sur vos dates. Votre demande a été annulée — vous pouvez en formuler une nouvelle.',
+      {
+        kind: 'refused',
+        actor,
+        partnerId: booking.vehicle?.partnerId || booking.apartment?.partnerId,
+      },
     );
   }
 
@@ -252,6 +320,10 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
     });
 
     const title = booking.vehicle?.title || booking.apartment?.title || 'votre bien';
+    const clientLabel = this.clientName(booking.user);
+    const isStaff = ['ADMIN', 'MANAGER', 'COMMERCIAL'].includes(actor.role || '');
+    const partnerId = booking.vehicle?.partnerId || booking.apartment?.partnerId;
+
     await this.inApp.createNotification({
       type: 'RESERVATION_CONFIRMED',
       titleFr: 'Disponibilité confirmée',
@@ -261,6 +333,71 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
       link: `/bookings/${bookingId}`,
       userId: updated.userId,
     });
+
+    await this.inApp.createNotification({
+      type: 'RESERVATION_CONFIRMED',
+      titleFr: 'Disponibilité confirmée',
+      titleEn: 'Availability confirmed',
+      messageFr: `« ${title} » confirmé disponible — paiement client ouvert 24 h.${isStaff ? ' (admin)' : ' (partenaire)'}`,
+      messageEn: `"${title}" confirmed available — client payment window 24h.`,
+      link: `/admin/reservations/${bookingId}`,
+      isGlobal: true,
+    });
+
+    if (booking.user?.email) {
+      this.fireEmail(
+        this.email.sendAvailabilityConfirmedClient({
+          email: booking.user.email,
+          userName: clientLabel,
+          itemTitle: title,
+          bookingId,
+          totalPrice: updated.totalPrice,
+        }),
+        'availability confirmed → client',
+      );
+    }
+
+    this.fireEmail(
+      this.email.sendAdminAlert(
+        `Disponibilité confirmée — ${title}`,
+        `
+          <h1 style="color:#b91c1c;font-size:22px;">Disponibilité confirmée</h1>
+          <p>Bien : <strong>« ${title} »</strong></p>
+          <p>Client : ${clientLabel || '—'} (${booking.user?.email || '—'})</p>
+          <p>Action par : ${isStaff ? 'administration' : 'partenaire'}</p>
+          <p>Paiement client ouvert 24 h. Réf. : ${bookingId}</p>
+        `,
+        'Paiement client sous 24 h',
+      ),
+      'availability confirmed → admin',
+    );
+
+    if (isStaff && partnerId) {
+      const partner = await this.resolvePartnerContact(partnerId);
+      if (partner?.userId) {
+        await this.inApp.createNotification({
+          type: 'RESERVATION_CONFIRMED',
+          titleFr: 'Disponibilité validée par Kadoor',
+          titleEn: 'Availability confirmed by Kadoor',
+          messageFr: `Kadoor a confirmé la disponibilité de « ${title} ». Le client peut payer.`,
+          messageEn: `Kadoor confirmed availability for "${title}". The client can pay.`,
+          link: `/espace-partenaire/reservations`,
+          userId: partner.userId,
+        });
+      }
+      if (partner?.email) {
+        this.fireEmail(
+          this.email.sendPartnerStaffActionNotice({
+            email: partner.email,
+            partnerName: partner.fullName || partner.legalName || undefined,
+            itemTitle: title,
+            actionLabel: 'Disponibilité validée par Kadoor',
+            detail: 'La disponibilité a été confirmée. Le client peut procéder au paiement sous 24 h.',
+          }),
+          'availability confirmed → partner',
+        );
+      }
+    }
 
     return updated;
   }
@@ -320,6 +457,10 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
     });
 
     const title = booking.vehicle?.title || booking.apartment?.title || 'le bien demandé';
+    const clientLabel = this.clientName(booking.user);
+    const isStaff = ['ADMIN', 'MANAGER', 'COMMERCIAL'].includes(actor.role || '');
+    const partnerId = booking.vehicle?.partnerId || booking.apartment?.partnerId;
+
     await this.inApp.createNotification({
       type: 'SYSTEM',
       titleFr: 'Autres options disponibles',
@@ -329,6 +470,73 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
       link: `/bookings/${bookingId}`,
       userId: updated.userId,
     });
+
+    await this.inApp.createNotification({
+      type: 'SYSTEM',
+      titleFr: 'Alternatives proposées au client',
+      titleEn: 'Alternatives proposed to client',
+      messageFr: `« ${title} » → ${snaps.length} alternative(s) envoyée(s) au client.${isStaff ? ' (admin)' : ' (partenaire)'}`,
+      messageEn: `"${title}" → ${snaps.length} alternative(s) sent to client.`,
+      link: `/admin/reservations/${bookingId}`,
+      isGlobal: true,
+    });
+
+    if (booking.user?.email) {
+      this.fireEmail(
+        this.email.sendAlternativesProposedClient({
+          email: booking.user.email,
+          userName: clientLabel,
+          itemTitle: title,
+          bookingId,
+          alternativeTitles: snaps.map((s) => s.title),
+          proposalMessage: dto.message?.trim() || null,
+        }),
+        'alternatives → client',
+      );
+    }
+
+    this.fireEmail(
+      this.email.sendAdminAlert(
+        `Alternatives proposées — ${title}`,
+        `
+          <h1 style="color:#b91c1c;font-size:22px;">Alternatives proposées</h1>
+          <p>Bien initial : <strong>« ${title} »</strong></p>
+          <p>Client : ${clientLabel || '—'} (${booking.user?.email || '—'})</p>
+          <p>Options : ${snaps.map((s) => s.title).join(', ')}</p>
+          <p>Action par : ${isStaff ? 'administration' : 'partenaire'}</p>
+          <p>Réf. : ${bookingId}</p>
+        `,
+        'Choix client sous 24 h',
+      ),
+      'alternatives → admin',
+    );
+
+    if (isStaff && partnerId) {
+      const partner = await this.resolvePartnerContact(partnerId);
+      if (partner?.userId) {
+        await this.inApp.createNotification({
+          type: 'SYSTEM',
+          titleFr: 'Alternatives envoyées par Kadoor',
+          titleEn: 'Alternatives sent by Kadoor',
+          messageFr: `Kadoor a proposé ${snaps.length} alternative(s) au client pour « ${title} ».`,
+          messageEn: `Kadoor proposed ${snaps.length} alternative(s) for "${title}".`,
+          link: `/espace-partenaire/reservations`,
+          userId: partner.userId,
+        });
+      }
+      if (partner?.email) {
+        this.fireEmail(
+          this.email.sendPartnerStaffActionNotice({
+            email: partner.email,
+            partnerName: partner.fullName || partner.legalName || undefined,
+            itemTitle: title,
+            actionLabel: 'Alternatives proposées par Kadoor',
+            detail: `${snaps.length} option(s) ont été envoyées au client.`,
+          }),
+          'alternatives → partner',
+        );
+      }
+    }
 
     return updated;
   }
@@ -416,10 +624,22 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
     if (booking.status !== 'PENDING' || !booking.awaitingClientChoice) {
       throw new BadRequestException('Aucune proposition en attente');
     }
-    return this.cancelPendingWithClientNotice(bookingId, 'Vous avez décliné les alternatives proposées. La demande a été annulée.');
+    return this.cancelPendingWithClientNotice(
+      bookingId,
+      'Vous avez décliné les alternatives proposées. La demande a été annulée.',
+      { kind: 'declined' },
+    );
   }
 
-  async cancelPendingWithClientNotice(bookingId: string, clientMessageFr: string) {
+  async cancelPendingWithClientNotice(
+    bookingId: string,
+    clientMessageFr: string,
+    meta?: {
+      kind?: 'refused' | 'declined' | 'expired';
+      actor?: { id: string; role?: string };
+      partnerId?: string | null;
+    },
+  ) {
     const updated = await this.prisma.booking.update({
       where: { id: bookingId },
       data: {
@@ -430,21 +650,97 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
         paymentDeadline: null,
       },
       include: {
-        vehicle: { select: { title: true } },
-        apartment: { select: { title: true } },
-        user: { select: { id: true, email: true } },
+        vehicle: { select: { title: true, partnerId: true } },
+        apartment: { select: { title: true, partnerId: true } },
+        user: { select: { id: true, email: true, firstName: true, lastName: true } },
       },
     });
     const title = updated.vehicle?.title || updated.apartment?.title || 'votre réservation';
+    const clientMsg = clientMessageFr.replace('votre réservation', `« ${title} »`);
+    const clientLabel = this.clientName(updated.user);
+    const kind = meta?.kind || 'expired';
+    const isStaff = ['ADMIN', 'MANAGER', 'COMMERCIAL'].includes(meta?.actor?.role || '');
+    const partnerId =
+      meta?.partnerId || updated.vehicle?.partnerId || updated.apartment?.partnerId;
+
     await this.inApp.createNotification({
       type: 'RESERVATION_CANCELLED',
       titleFr: 'Réservation annulée',
       titleEn: 'Reservation cancelled',
-      messageFr: clientMessageFr.replace('votre réservation', `« ${title} »`),
+      messageFr: clientMsg,
       messageEn: `Your reservation for "${title}" was cancelled.`,
       link: `/bookings`,
       userId: updated.userId,
     });
+
+    await this.inApp.createNotification({
+      type: 'RESERVATION_CANCELLED',
+      titleFr:
+        kind === 'refused'
+          ? 'Disponibilité refusée'
+          : kind === 'declined'
+            ? 'Client a décliné les alternatives'
+            : 'Réservation expirée',
+      titleEn: 'Reservation cancelled',
+      messageFr: `« ${title} » — ${clientMsg}`,
+      messageEn: `"${title}" cancelled.`,
+      link: `/admin/reservations/${bookingId}`,
+      isGlobal: true,
+    });
+
+    if (updated.user?.email) {
+      this.fireEmail(
+        this.email.sendAvailabilityRefusedClient({
+          email: updated.user.email,
+          userName: clientLabel,
+          itemTitle: title,
+          message: clientMsg,
+        }),
+        `cancel (${kind}) → client`,
+      );
+    }
+
+    this.fireEmail(
+      this.email.sendAdminAlert(
+        `${kind === 'refused' ? 'Indisponibilité' : kind === 'declined' ? 'Alternatives déclinées' : 'Expiration'} — ${title}`,
+        `
+          <h1 style="color:#b91c1c;font-size:22px;">Demande annulée</h1>
+          <p>Bien : <strong>« ${title} »</strong></p>
+          <p>Client : ${clientLabel || '—'} (${updated.user?.email || '—'})</p>
+          <p>Motif : ${clientMsg}</p>
+          <p>Réf. : ${bookingId}</p>
+        `,
+      ),
+      `cancel (${kind}) → admin`,
+    );
+
+    if (kind === 'refused' && isStaff && partnerId) {
+      const partner = await this.resolvePartnerContact(partnerId);
+      if (partner?.userId) {
+        await this.inApp.createNotification({
+          type: 'RESERVATION_CANCELLED',
+          titleFr: 'Demande annulée par Kadoor',
+          titleEn: 'Request cancelled by Kadoor',
+          messageFr: `Kadoor a indiqué « ${title} » indisponible. La demande client a été annulée.`,
+          messageEn: `Kadoor marked "${title}" unavailable. Client request cancelled.`,
+          link: `/espace-partenaire/reservations`,
+          userId: partner.userId,
+        });
+      }
+      if (partner?.email) {
+        this.fireEmail(
+          this.email.sendPartnerStaffActionNotice({
+            email: partner.email,
+            partnerName: partner.fullName || partner.legalName || undefined,
+            itemTitle: title,
+            actionLabel: 'Demande annulée par Kadoor',
+            detail: 'Le bien a été indiqué indisponible. La demande client a été annulée.',
+          }),
+          'refuse → partner',
+        );
+      }
+    }
+
     return updated;
   }
 
@@ -595,6 +891,7 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
       await this.cancelPendingWithClientNotice(
         b.id,
         'Délai dépassé : nous n’avons pas pu confirmer la disponibilité à temps. Votre demande a été annulée. Vous pouvez en formuler une nouvelle.',
+        { kind: 'expired' },
       );
     }
 
@@ -611,6 +908,7 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
       await this.cancelPendingWithClientNotice(
         b.id,
         'Délai dépassé pour choisir une alternative. Votre demande a été annulée.',
+        { kind: 'expired' },
       );
     }
 
@@ -628,6 +926,7 @@ export class PartnerAvailabilityService implements OnModuleInit, OnModuleDestroy
       await this.cancelPendingWithClientNotice(
         b.id,
         'Délai de paiement dépassé. Votre réservation a été annulée. Vous pouvez recommencer une demande.',
+        { kind: 'expired' },
       );
     }
 
